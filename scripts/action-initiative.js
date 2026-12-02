@@ -653,6 +653,7 @@ async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = 
     const { choice, mode } = await updateInitiativeConfirmationDialog();
     if (choice === 'cancel') return null;
     applyAdvantageMode(config, mode);
+    dialog.configure = false; // roll straight away, no second roll window (same as attacks)
     if (choice !== 'yes') return wrapped(config, dialog, message);
 
     declaring = true;
