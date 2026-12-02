@@ -407,7 +407,10 @@ Hooks.on('preCreateChatMessage', message => {
     if (!(message.rolls?.length || (message.type && message.type !== 'base'))) return;
 
     const actorId = message.speaker?.actor;
-    const combatant = actorId ? combat.combatants.find(c => c.actorId === actorId) : null;
+    // Match the exact token first, so several tokens of one monster are kept apart.
+    const tokenId = message.speaker?.token;
+    const combatant = (tokenId ? combat.combatants.find(c => c.tokenId === tokenId) : null)
+        ?? (actorId ? combat.combatants.find(c => c.actorId === actorId) : null);
     if (!combatant || hasActed(combatant)) return;
 
     const gms = game.users.filter(u => u.isGM).map(u => u.id);
