@@ -12,13 +12,13 @@ Hooks.once('init', () => {
     // Every activity type except Cast and Forward (they hand over to another activity, which prompts itself).
     for (const [type, cfg] of Object.entries(CONFIG.DND5E.activityTypes)) {
         if (['cast', 'forward'].includes(type)) continue;
-        libWrapper.register(moduleID, `CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'WRAPPER');
+        libWrapper.register(moduleID, `CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'MIXED');
     }
-    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'WRAPPER');
-    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'WRAPPER');
+    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'MIXED');
+    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'MIXED');
     // Skills, tools, ability checks and saving throws.
     for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
-        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'WRAPPER');
+        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'MIXED');
     }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
