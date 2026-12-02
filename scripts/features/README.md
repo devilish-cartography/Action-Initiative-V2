@@ -1,0 +1,28 @@
+# Features
+
+Each file here is one self-contained feature. The main script (`../action-initiative.js`) never
+depends on them: it only announces what it is doing through hooks, and a feature listens.
+
+| File | What it does | Switch |
+|---|---|---|
+| `retarget.js` | On the creature's turn, a stored attack can be aimed at another creature within reach, for -2. | World setting **Allow Changing Targets (-2)**, or remove the file from `esmodules` in `module.json`. |
+
+## Hooks the main script offers
+
+| Hook | When | What a feature can do |
+|---|---|---|
+| `actionInitiative.deferAttack` `(entry, { activity, combatant })` | An attack is stored at declaration | Add its own data to `entry`. |
+| `actionInitiative.turnPromptFields` `({ combatant, entries, extras })` | The turn prompt is built | Push `{ key, html, read(form) }` onto `extras` to add a field. |
+| `actionInitiative.preDeferredAttack` `(ctx)` | Just before a stored attack is rolled | Change `ctx.rollConfig`, or add text to `ctx.notes` (shown on the card). |
+
+## If something goes wrong with a feature
+
+1. Turn its setting off. If the problem goes away, it was that feature.
+2. If the module won't load at all, remove the feature's file from `esmodules` in `module.json`.
+   A feature file that fails to load does not stop the main script from loading.
+3. Console lines from a feature start with `action-initiative |` and name the feature.
+
+## Adding a feature
+
+Create a new file here, give it its own setting, listen to the hooks above, and add it to
+`esmodules` in `module.json`.

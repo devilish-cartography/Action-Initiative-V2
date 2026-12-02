@@ -14,7 +14,8 @@
         "verified": "14"
     },
     "esmodules": [
-        "./scripts/action-initiative.js"
+        "./scripts/action-initiative.js",
+        "./scripts/features/retarget.js"
     ],
     "styles": [],
     "packs": [

@@ -598,7 +598,9 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     }
 
     if (choice === 'yes') {
-        await addDeferred(combatant, { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId });
+        const entry = { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId };
+        Hooks.callAll('actionInitiative.deferAttack', entry, { activity, combatant }); // extension point: features may add data
+        await addDeferred(combatant, entry);
         // Show the attack and damage rows on the card as "???" until the creature's turn.
         if (cardId) {
             await setCardFlag(cardId, 'pendingAttack', {
@@ -744,6 +746,12 @@ async function turnPrompt(combatant) {
         <p class="hint">Applies to the attack or check you declared. Anything other than System default
         replaces whatever advantage or disadvantage the system would have applied.</p>`);
 
+    // Extension point: other features (see scripts/features/) may add their own fields to this prompt.
+    // Each extra is { key, html, read(form) }.
+    const extras = [];
+    Hooks.callAll('actionInitiative.turnPromptFields', { combatant, entries: mine, extras });
+    for (const extra of extras) fields.push(extra.html);
+
     const answer = fields.length ? await foundry.applications.api.DialogV2.wait({
         window: { title: `${combatant.name}'s turn` },
         content: fields.join(''),
@@ -751,21 +759,22 @@ async function turnPrompt(combatant) {
             action: 'go', label: 'Continue', default: true,
             callback: (event, button) => ({
                 movement: button.form?.elements?.movement?.value ?? 'plan',
-                rollMode: button.form?.elements?.rollMode?.value ?? 'default'
+                rollMode: button.form?.elements?.rollMode?.value ?? 'default',
+                extras: Object.fromEntries(extras.map(x => [x.key, x.read(button.form)]))
             })
         }],
         rejectClose: false
     }) : null;
-    const { movement = 'plan', rollMode = 'default' } = answer ?? {};
+    const { movement = 'plan', rollMode = 'default', extras: extraAnswers = {} } = answer ?? {};
 
     if (hasPlan) {
         await tokenDoc.unsetFlag(moduleID, 'plan');
         if (movement === 'plan') await playPlannedMove(tokenDoc, plan);
     }
-    if (mine.length) await runDeferred(combatant, mine, rollMode);
+    if (mine.length) await runDeferred(combatant, mine, rollMode, extraAnswers);
 }
 
-async function runDeferred(combatant, entries, mode) {
+async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
     const done = new Set(entries.map(e => e.id));
     const remaining = getDeferred(combatant).filter(e => !done.has(e.id));
     if (remaining.length) await combatant.setFlag(moduleID, 'deferred', remaining);
@@ -783,8 +792,11 @@ async function runDeferred(combatant, entries, mode) {
                 if (!activity) continue;
                 const messageConfig = { create: false };
                 if (entry.messageId) messageConfig.data = { system: { origin: entry.messageId } };
+                // Extension point: features may change the roll configuration or leave a note for the card.
+                const ctx = { combatant, entry, activity, extraAnswers, rollConfig: {}, notes: [] };
+                Hooks.callAll('actionInitiative.preDeferredAttack', ctx);
                 // The result is written into the action's card instead of posting another message.
-                const rolls = await activity.rollAttack({}, { configure: false }, messageConfig);
+                const rolls = await activity.rollAttack(ctx.rollConfig, { configure: false }, messageConfig);
                 const roll = rolls?.[0];
                 if (roll && entry.messageId) {
                     await setCardFlag(entry.messageId, 'attack', {
@@ -792,7 +804,8 @@ async function runDeferred(combatant, entries, mode) {
                         formula: roll.formula,
                         mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
                         crit: !!roll.isCritical,
-                        fumble: !!roll.isFumble
+                        fumble: !!roll.isFumble,
+                        note: ctx.notes.join('; ')
                     });
                 }
             } else {
@@ -949,7 +962,8 @@ Hooks.on('renderChatMessageHTML', (message, html) => {
         const a = f.attack;
         const mode = a.mode === 'advantage' ? ' (Advantage)' : a.mode === 'disadvantage' ? ' (Disadvantage)' : '';
         const note = a.crit ? ' Critical!' : a.fumble ? ' Fumble!' : '';
-        attackMarkup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}`;
+        const extra = a.note ? ` <em>(${a.note})</em>` : '';
+        attackMarkup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}${extra}`;
     } else if (waiting) {
         attackMarkup = `<strong>Attack</strong>: <strong>???</strong> <em>(rolled on ${f.pendingAttack.creature}'s turn)</em>`;
     }
