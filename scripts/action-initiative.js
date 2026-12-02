@@ -15,6 +15,7 @@ Hooks.once('init', () => {
         libWrapper.register(moduleID, `CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'WRAPPER');
     }
     libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'WRAPPER');
+    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'WRAPPER');
     // Skills, tools, ability checks and saving throws.
     for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
         libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, rollWithDeclaration, 'WRAPPER');
@@ -47,6 +48,15 @@ Hooks.once('init', () => {
         default: 0
     });
 
+    game.settings.register(moduleID, 'focusChat', {
+        name: 'Show Initiative Rolls in Chat',
+        hint: 'When someone declares their initiative, scroll everyone\'s chat to that roll.',
+        scope: 'world',
+        config: true,
+        type: Boolean,
+        default: true
+    });
+
     game.settings.register(moduleID, 'enableHideInitiative', {
         name: 'Enable Initiative Hiding',
         scope: 'world',
@@ -60,10 +70,14 @@ Hooks.once('init', () => {
 Hooks.once('socketlib.ready', () => {
     socket = socketlib.registerModule(moduleID);
     socket.register('startTimer', startTimer);
+    socket.register('showMessage', showMessage);
 });
 
 Hooks.once('ready', () => {
     if (game.settings.get(moduleID, 'timerStartTime')) startTimer();
+    if (game.user.isGM && game.modules.get('midi-qol')?.active) {
+        ui.notifications.warn('Action Initiative V2: Midi QOL is active. It replaces the attack and damage roll workflow, which can conflict with this module. If attacks misbehave, turn Midi QOL off.', { permanent: true });
+    }
 });
 
 
@@ -134,7 +148,7 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
                 if (!combatant) return;
 
                 const chatMessageID = combatant.getFlag(moduleID, 'chatMessageID');
-                const chatMessageEl = ui.chat.element.querySelector(`li[data-message-id="${chatMessageID}"`);
+                const chatMessageEl = ui.chat.element.querySelector(`li[data-message-id="${chatMessageID}"]`);
                 if (chatMessageEl) {
                     ui.sidebar.activateTab('chat');
                     chatMessageEl.scrollIntoView();
@@ -270,6 +284,7 @@ async function onRoundStart(combat) {
         const promises = [];
         game.combat.combatants.forEach(c => {
             promises.push(c.setFlag(moduleID, 'initiativeRevealed', false));
+            if (c.getFlag(moduleID, 'pendingDamage')) promises.push(c.unsetFlag(moduleID, 'pendingDamage'));
         });
         await Promise.all(promises);
         if (timerInterval) clearInterval(timerInterval);
@@ -369,6 +384,9 @@ async function useActivity(wrapped, ...args) {
     const choice = await updateInitiativeConfirmationDialog();
     if (choice === 'cancel') return;
 
+    // dnd5e starts the attack roll from inside use(), so the decision must be recorded first.
+    if (activity.type === 'attack') decisions.set(activity.uuid, choice);
+
     declaring = true;
     let results;
     try {
@@ -376,21 +394,20 @@ async function useActivity(wrapped, ...args) {
     } finally {
         declaring = false;
     }
-    if (!results) return results; // the player backed out of the usage dialog
-
-    if (activity.type === 'attack') {
-        // The attack roll comes later (or straight away); remember the choice for it.
-        decisions.set(activity.uuid, choice);
-    } else if (choice === 'yes') {
-        await rollActivityInitiative(activity, combatant);
+    if (!results) { // the player backed out of the usage dialog
+        decisions.delete(activity.uuid);
+        return results;
     }
+
+    if (activity.type !== 'attack' && choice === 'yes') await rollActivityInitiative(activity, combatant);
     return results;
 }
 
-async function rollAttack(wrapped, ...args) {
+// Attack rolls go straight out (no roll dialog) once Yes or No has been chosen.
+async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
     const combatant = getCombatantFor(activity.actor);
-    if (!combatant || !activationDeclares(activity)) return wrapped(...args);
+    if (!combatant || !activationDeclares(activity)) return wrapped(config, dialog, message);
 
     // Already decided when the attack was used: do not ask a second time.
     if (!decisions.has(activity.uuid)) {
@@ -398,7 +415,8 @@ async function rollAttack(wrapped, ...args) {
         if (choice === 'cancel') return;
         decisions.set(activity.uuid, choice);
     }
-    return wrapped(...args);
+    dialog.configure = false;
+    return wrapped(config, dialog, message);
 }
 
 Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
@@ -408,17 +426,117 @@ Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
 
     const choice = decisions.get(activity.uuid);
     decisions.delete(activity.uuid);
-    if (choice !== 'yes') return;
+    if (!choice) return;
 
-    // Only the user who rolled it sets the initiative.
+    // Only the user who rolled it handles it.
     if (roll.parent && roll.parent.author?.id && roll.parent.author.id !== game.user.id) return;
 
     const combatant = getCombatantFor(activity.actor);
     if (!combatant) return;
 
+    // Hold the damage roll until this combatant's turn (whether or not they declared initiative).
+    await saveDamageForTurn(combatant, activity, roll);
+
+    if (choice !== 'yes') return;
     const isRanged = activity.attack?.type?.value === 'ranged';
     await setInitiative(combatant, isRanged ? 2 : 1, roll.total, roll.parent?.id);
 });
+
+/* ------------------------------------------------------------------ */
+/*  Damage waits for the combatant's turn                              */
+/* ------------------------------------------------------------------ */
+
+let damageBypass = false;
+
+async function saveDamageForTurn(combatant, activity, roll) {
+    const pending = (combatant.getFlag(moduleID, 'pendingDamage') ?? []).filter(p => p.activityUuid !== activity.uuid);
+    pending.push({
+        activityUuid: activity.uuid,
+        userId: game.user.id,
+        name: activity.item.name,
+        attackTotal: roll.total,
+        ability: roll.options?.ability,
+        ammunition: roll.options?.ammunition,
+        attackMode: roll.options?.attackMode,
+        isCritical: !!roll.isCritical
+    });
+    await combatant.setFlag(moduleID, 'pendingDamage', pending);
+}
+
+// Blocks the damage button until the combatant's turn (their own turn rolls it through the prompt below).
+async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
+    const activity = this;
+    const combatant = getCombatantFor(activity.actor);
+    const pending = combatant?.getFlag(moduleID, 'pendingDamage')?.some(p => p.activityUuid === activity.uuid);
+    if (damageBypass || !pending) return wrapped(config, dialog, message);
+
+    if (game.combat.combatant?.id === combatant.id) { // it is their turn: roll normally
+        await clearPendingDamage(combatant, activity.uuid);
+        return wrapped(config, dialog, message);
+    }
+    ui.notifications.info(`${activity.item.name}: damage is saved until ${combatant.name}'s turn in initiative.`);
+}
+
+async function clearPendingDamage(combatant, activityUuid) {
+    const left = (combatant.getFlag(moduleID, 'pendingDamage') ?? []).filter(p => p.activityUuid !== activityUuid);
+    if (left.length) return combatant.setFlag(moduleID, 'pendingDamage', left);
+    return combatant.unsetFlag(moduleID, 'pendingDamage');
+}
+
+// When a turn starts, the player who made the attack is asked whether to roll its saved damage.
+Hooks.on('combatTurnChange', async combat => {
+    const combatant = combat.combatant;
+    const pending = combatant?.getFlag(moduleID, 'pendingDamage');
+    if (!pending?.length) return;
+
+    for (const entry of pending.filter(p => p.userId === game.user.id)) {
+        const activity = fromUuidSync(entry.activityUuid);
+        await clearPendingDamage(combatant, entry.activityUuid);
+        if (!activity) continue;
+
+        const crit = entry.isCritical ? ' (Critical Hit!)' : '';
+        const choice = await foundry.applications.api.DialogV2.wait({
+            window: { title: `${combatant.name}'s turn: ${entry.name}` },
+            content: `<p>Your attack rolled <strong>${entry.attackTotal}</strong>${crit}. Roll its damage now?</p>`,
+            buttons: [
+                { action: 'roll', label: 'Roll Damage', default: true },
+                { action: 'skip', label: 'It missed / skip' }
+            ],
+            rejectClose: false
+        });
+        if (choice !== 'roll') continue;
+
+        damageBypass = true;
+        try {
+            const { ability, ammunition, attackMode, isCritical } = entry;
+            await activity.rollDamage({ ability, ammunition, attackMode, isCritical },
+                isCritical ? { options: { defaultButton: 'critical' } } : {});
+        } finally {
+            damageBypass = false;
+        }
+    }
+});
+
+/* ------------------------------------------------------------------ */
+/*  Bring everyone's chat to the declaring roll                        */
+/* ------------------------------------------------------------------ */
+
+function showMessage(id, tries = 0) {
+    if (!id) return;
+    const el = ui.chat?.element?.querySelector(`li[data-message-id="${id}"]`);
+    if (!el) { // message may not be drawn yet, or this user may not be allowed to see it
+        if (tries < 10) setTimeout(() => showMessage(id, tries + 1), 200);
+        return;
+    }
+    ui.sidebar?.activateTab?.('chat');
+    el.scrollIntoView({ block: 'center' });
+}
+
+function focusChat(messageId) {
+    if (!messageId || !game.settings.get(moduleID, 'focusChat')) return;
+    if (socket) socket.executeForEveryone('showMessage', messageId);
+    else showMessage(messageId);
+}
 
 // Skills, tools, ability checks and saving throws.
 async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = {}) {
@@ -479,7 +597,9 @@ async function setInitiative(combatant, group, total, chatMessageID) {
     if (tiebreak && Number.isFinite(dex)) initiativeString += String(dex).padStart(2, '0');
 
     if (chatMessageID) await combatant.setFlag(moduleID, 'chatMessageID', chatMessageID);
-    return combatant.update({ initiative: Number(initiativeString) });
+    const result = await combatant.update({ initiative: Number(initiativeString) });
+    focusChat(chatMessageID);
+    return result;
 }
 
 async function updateInitiativeConfirmationDialog() {
