@@ -18,7 +18,7 @@ Hooks.once('init', () => {
     libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'WRAPPER');
     // Skills, tools, ability checks and saving throws.
     for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
-        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, rollWithDeclaration, 'WRAPPER');
+        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'WRAPPER');
     }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
@@ -83,6 +83,7 @@ Hooks.once('socketlib.ready', () => {
     socket.register('startTimer', startTimer);
     socket.register('showMessage', showMessage);
     socket.register('promoteNext', promoteNext);
+    socket.register('setCardFlag', setCardFlag);
 });
 
 Hooks.once('ready', () => {
@@ -301,7 +302,7 @@ async function onRoundStart(combat) {
         const promises = [combat.setFlag(moduleID, 'phase', 'declare')];
         game.combat.combatants.forEach(c => {
             promises.push(c.setFlag(moduleID, 'initiativeRevealed', false));
-            if (c.getFlag(moduleID, 'pendingDamage')) promises.push(c.unsetFlag(moduleID, 'pendingDamage'));
+            if (c.getFlag(moduleID, 'deferred')) promises.push(c.unsetFlag(moduleID, 'deferred'));
             if (c.getFlag(moduleID, 'declaredAt') !== undefined) promises.push(c.unsetFlag(moduleID, 'declaredAt'));
             if (c.getFlag(moduleID, 'actedIndex') !== undefined) promises.push(c.unsetFlag(moduleID, 'actedIndex'));
             if (c.token?.getFlag(moduleID, 'plan')) promises.push(c.token.unsetFlag(moduleID, 'plan'));
@@ -449,19 +450,27 @@ async function drawTargets(wrapped) {
 /*  Declaring an action for initiative                                 */
 /* ------------------------------------------------------------------ */
 /*
- * While in combat, an Action or Bonus Action (item, feature, spell, skill, tool, ability check or
- * saving throw) first asks "Update Initiative?". If the player says Yes, a d20 is tied to the action
- * and the result sets their place in initiative:
- *   - The d20 uses the action's ability score. With no ability score it is a flat d20.
- *   - The whole number is the group: 3 = support / non-damaging, 2 = ranged or spell damage, 1 = melee.
- *   - The decimals are the d20 total (then the Dex score if dnd5e's Dex tiebreaker is on).
+ * While a round is in the declaring phase, an Action or Bonus Action (item, feature, spell, skill, tool,
+ * ability check or saving throw) first asks "Update Initiative?". On Yes:
+ *   - an initiative d20 is rolled quietly (no chat message), tied to the action's ability score, or a
+ *     flat d20 with none, and sets the creature's place in initiative;
+ *   - the initiative result is written into the action's own chat card;
+ *   - the action's real d20 (the attack, skill, tool, check or save) is stored, and rolled on the
+ *     creature's turn, where the player picks System default / Normal / Advantage / Disadvantage.
+ * Initiative is stored as group.total: 3 = support / non-damaging, 2 = ranged or spell damage, 1 = melee.
  * Reactions (and anything that is not an Action or Bonus Action) never prompt.
  */
 
-// Activity decisions made when an activity was used, waiting for its attack roll: activity uuid -> 'yes' | 'no'
+// Attack decisions made when an activity was used, waiting for its attack roll: activity uuid -> 'yes' | 'no'
 const decisions = new Map();
 // Set while a wrapped action is running, so one action never prompts twice.
 let declaring = false;
+// True while stored rolls are being played on their owner's turn.
+let deferredRun = false;
+// The roll-mode override chosen on the turn prompt ('normal' | 'advantage' | 'disadvantage'), or null.
+let advOverride = null;
+
+const isDeclaring = combat => !!combat && phaseOf(combat) === 'declare';
 
 function getCombatantFor(actor) {
     if (!actor?.inCombat || !game.combat) return null;
@@ -475,17 +484,48 @@ function activationDeclares(activity) {
     return ['action', 'bonus'].includes(activity.activation?.type);
 }
 
+/* ---- Stored (deferred) rolls ---- */
+
+const getDeferred = combatant => combatant.getFlag(moduleID, 'deferred') ?? [];
+
+async function addDeferred(combatant, entry) {
+    const list = [...getDeferred(combatant), { id: foundry.utils.randomID(), ...entry }];
+    return combatant.setFlag(moduleID, 'deferred', list);
+}
+
+/* ---- Declaring ---- */
+
+// A quiet d20 (no chat message): ability modifier if there is one, otherwise a flat d20.
+async function rollInitiativeD20(actor, abilityKey) {
+    const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
+    const hasMod = Number.isFinite(mod);
+    const roll = new Roll(hasMod ? '1d20 + @mod' : '1d20', { mod });
+    await roll.evaluate();
+    const label = hasMod ? (CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey) : 'flat d20';
+    return { total: roll.total, formula: roll.formula, label };
+}
+
+// Roll initiative for an activity and write it into the activity's chat card.
+async function declareActivity(activity, combatant, cardId) {
+    const abilityKey = activity.ability || activity.item?.abilityMod || null;
+    const init = await rollInitiativeD20(activity.actor, abilityKey);
+    const group = activity.type === 'attack'
+        ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
+        : activityGroup(activity);
+    await setInitiative(combatant, group, init.total, cardId);
+    if (cardId) await setCardFlag(cardId, 'initiative', init);
+}
+
 async function useActivity(wrapped, ...args) {
     const activity = this;
-    const actor = activity.actor;
-    const combatant = getCombatantFor(actor);
-    if (declaring || !combatant || !activationDeclares(activity)) return wrapped(...args);
+    const combatant = getCombatantFor(activity.actor);
+    if (declaring || !combatant || !isDeclaring(game.combat) || !activationDeclares(activity)) return wrapped(...args);
 
-    const { choice, mode } = await updateInitiativeConfirmationDialog();
+    const choice = await updateInitiativeConfirmationDialog();
     if (choice === 'cancel') return;
 
     // dnd5e starts the attack roll from inside use(), so the decision must be recorded first.
-    if (activity.type === 'attack') decisions.set(activity.uuid, { choice, mode });
+    if (activity.type === 'attack') decisions.set(activity.uuid, choice);
 
     declaring = true;
     let results;
@@ -499,193 +539,79 @@ async function useActivity(wrapped, ...args) {
         return results;
     }
 
-    if (activity.type !== 'attack' && choice === 'yes') await rollActivityInitiative(activity, combatant, mode);
+    if (choice === 'yes') await declareActivity(activity, combatant, results.message?.id);
     return results;
 }
 
-// Attack rolls go straight out (no roll dialog) once Yes or No has been chosen.
+// Declared attacks are stored for the creature's turn. Any other attack roll goes out with no roll window.
 async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
     const combatant = getCombatantFor(activity.actor);
-    if (!combatant || !activationDeclares(activity)) return wrapped(config, dialog, message);
-
-    // Already decided when the attack was used: do not ask a second time.
-    if (!decisions.has(activity.uuid)) {
-        const answer = await updateInitiativeConfirmationDialog();
-        if (answer.choice === 'cancel') return;
-        decisions.set(activity.uuid, answer);
+    if (deferredRun || !combatant || !isDeclaring(game.combat) || !activationDeclares(activity)) {
+        return wrapped(config, dialog, message);
     }
-    applyAdvantageMode(config, decisions.get(activity.uuid).mode);
+
+    const cardId = message?.data?.system?.origin
+        ?? config.event?.target?.closest?.('[data-message-id]')?.dataset?.messageId ?? null;
+
+    let choice = decisions.get(activity.uuid);
+    decisions.delete(activity.uuid);
+    if (!choice) { // attack button clicked directly: ask now
+        choice = await updateInitiativeConfirmationDialog();
+        if (choice === 'cancel') return;
+        if (choice === 'yes') await declareActivity(activity, combatant, cardId);
+    }
+
+    if (choice === 'yes') {
+        await addDeferred(combatant, { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId });
+        return null;
+    }
     dialog.configure = false;
     return wrapped(config, dialog, message);
 }
 
-Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
-    const activity = data.subject;
-    const roll = rolls?.[0];
-    if (!activity || !roll) return;
+// Skills, tools, ability checks and saving throws. One wrapper per roll type so we know what to store.
+function makeRollWrapper(fn) {
+    return async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = {}) {
+        const actor = this;
+        const combatant = getCombatantFor(actor);
+        const skip = deferredRun || !combatant || declaring || !isDeclaring(game.combat)
+            || config.isConcentration                                   // concentration checks are not actions
+            || foundry.utils.getProperty(message, 'data.flags.dnd5e.requestResult'); // GM-requested rolls
+        if (skip) return wrapped(config, dialog, message);
 
-    const choice = decisions.get(activity.uuid)?.choice;
-    decisions.delete(activity.uuid);
-    if (!choice) return;
+        const choice = await updateInitiativeConfirmationDialog();
+        if (choice === 'cancel') return null;
 
-    // Only the user who rolled it handles it.
-    if (roll.parent && roll.parent.author?.id && roll.parent.author.id !== game.user.id) return;
-
-    const combatant = getCombatantFor(activity.actor);
-    if (!combatant) return;
-
-    // Hold the damage roll until this combatant's turn (whether or not they declared initiative).
-    await saveDamageForTurn(combatant, activity, roll);
-
-    if (choice !== 'yes') return;
-    const isRanged = activity.attack?.type?.value === 'ranged';
-    await setInitiative(combatant, isRanged ? 2 : 1, roll.total, roll.parent?.id);
-});
-
-/* ------------------------------------------------------------------ */
-/*  Damage waits for the combatant's turn                              */
-/* ------------------------------------------------------------------ */
-
-let damageBypass = false;
-
-async function saveDamageForTurn(combatant, activity, roll) {
-    const pending = (combatant.getFlag(moduleID, 'pendingDamage') ?? []).filter(p => p.activityUuid !== activity.uuid);
-    pending.push({
-        activityUuid: activity.uuid,
-        userId: game.user.id,
-        name: activity.item.name,
-        attackTotal: roll.total,
-        ability: roll.options?.ability,
-        ammunition: roll.options?.ammunition,
-        attackMode: roll.options?.attackMode,
-        isCritical: !!roll.isCritical
-    });
-    await combatant.setFlag(moduleID, 'pendingDamage', pending);
-}
-
-// Blocks the damage button until the combatant's turn (their own turn rolls it through the prompt below).
-async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
-    const activity = this;
-    const combatant = getCombatantFor(activity.actor);
-    const pending = combatant?.getFlag(moduleID, 'pendingDamage')?.some(p => p.activityUuid === activity.uuid);
-    if (damageBypass || !pending) return wrapped(config, dialog, message);
-
-    if (game.combat.combatant?.id === combatant.id) { // it is their turn: roll normally
-        await clearPendingDamage(combatant, activity.uuid);
-        return wrapped(config, dialog, message);
-    }
-    ui.notifications.info(`${activity.item.name}: damage is saved until ${combatant.name}'s turn in initiative.`);
-}
-
-async function clearPendingDamage(combatant, activityUuid) {
-    const left = (combatant.getFlag(moduleID, 'pendingDamage') ?? []).filter(p => p.activityUuid !== activityUuid);
-    if (left.length) return combatant.setFlag(moduleID, 'pendingDamage', left);
-    return combatant.unsetFlag(moduleID, 'pendingDamage');
-}
-
-// When a turn starts, the player who made the attack is asked whether to roll its saved damage.
-Hooks.on('combatTurnChange', async combat => {
-    const combatant = combat.combatant;
-    if (combatant && game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
-    if (combatant) await promptPlannedMove(combatant);
-    const pending = combatant?.getFlag(moduleID, 'pendingDamage');
-    if (!pending?.length) return;
-
-    for (const entry of pending.filter(p => p.userId === game.user.id)) {
-        const activity = fromUuidSync(entry.activityUuid);
-        await clearPendingDamage(combatant, entry.activityUuid);
-        if (!activity) continue;
-
-        const crit = entry.isCritical ? ' (Critical Hit!)' : '';
-        const choice = await foundry.applications.api.DialogV2.wait({
-            window: { title: `${combatant.name}'s turn: ${entry.name}` },
-            content: `<p>Your attack rolled <strong>${entry.attackTotal}</strong>${crit}. Roll its damage now?</p>`,
-            buttons: [
-                { action: 'roll', label: 'Roll Damage', default: true },
-                { action: 'skip', label: 'It missed / skip' }
-            ],
-            rejectClose: false
-        });
-        if (choice !== 'roll') continue;
-
-        damageBypass = true;
-        try {
-            const { ability, ammunition, attackMode, isCritical } = entry;
-            await activity.rollDamage({ ability, ammunition, attackMode, isCritical },
-                isCritical ? { options: { defaultButton: 'critical' } } : {});
-        } finally {
-            damageBypass = false;
+        if (choice === 'yes') {
+            const init = await rollInitiativeD20(actor, checkAbility(actor, config));
+            await setInitiative(combatant, 3, init.total);
+            await addDeferred(combatant, { type: 'check', fn, userId: game.user.id, config: storableConfig(config), init });
+            return null;
         }
-    }
-});
-
-/* ------------------------------------------------------------------ */
-/*  Bring everyone's chat to the declaring roll                        */
-/* ------------------------------------------------------------------ */
-
-function showMessage(id, tries = 0) {
-    if (!id) return;
-    const el = ui.chat?.element?.querySelector(`li[data-message-id="${id}"]`);
-    if (!el) { // message may not be drawn yet, or this user may not be allowed to see it
-        if (tries < 10) setTimeout(() => showMessage(id, tries + 1), 200);
-        return;
-    }
-    ui.sidebar?.activateTab?.('chat');
-    el.scrollIntoView({ block: 'center' });
+        dialog.configure = false; // roll straight away, no second roll window
+        return wrapped(config, dialog, message);
+    };
 }
 
-function focusChat(messageId) {
-    if (!messageId || !game.settings.get(moduleID, 'focusChat')) return;
-    if (socket) socket.executeForEveryone('showMessage', messageId);
-    else showMessage(messageId);
+function checkAbility(actor, config) {
+    if (config.ability === 'spellcasting') return actor.spellcastingAbility;
+    if (config.ability) return config.ability;
+    if (config.skill) return actor.system.skills?.[config.skill]?.ability ?? CONFIG.DND5E.skills[config.skill]?.ability ?? null;
+    if (config.tool) return actor.system.tools?.[config.tool]?.ability ?? CONFIG.DND5E.tools?.[config.tool]?.ability ?? null;
+    return null;
 }
 
-// Skills, tools, ability checks and saving throws.
-async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = {}) {
-    const actor = this;
-    const combatant = getCombatantFor(actor);
-    const skip = !combatant || declaring
-        || config.isConcentration                                   // concentration checks are not actions
-        || foundry.utils.getProperty(message, 'data.flags.dnd5e.requestResult'); // GM-requested rolls
-    if (skip) return wrapped(config, dialog, message);
-
-    const { choice, mode } = await updateInitiativeConfirmationDialog();
-    if (choice === 'cancel') return null;
-    applyAdvantageMode(config, mode);
-    dialog.configure = false; // roll straight away, no second roll window (same as attacks)
-    if (choice !== 'yes') return wrapped(config, dialog, message);
-
-    declaring = true;
-    let rolls;
+// Roll configuration without anything that can't be saved on a document (such as the click event).
+function storableConfig(config) {
+    const { event, ...rest } = config;
     try {
-        rolls = await wrapped(config, dialog, message);
-    } finally {
-        declaring = false;
+        return JSON.parse(JSON.stringify(rest));
+    } catch {
+        const picked = {};
+        for (const key of ['skill', 'tool', 'ability', 'advantage', 'disadvantage']) if (key in rest) picked[key] = rest[key];
+        return picked;
     }
-    const roll = Array.isArray(rolls) ? rolls[0] : rolls;
-    if (roll?.total !== undefined) await setInitiative(combatant, 3, roll.total, roll.parent?.id);
-    return rolls;
-}
-
-// An activity with no attack roll: roll a d20 plus its ability modifier, or a flat d20 with no ability.
-async function rollActivityInitiative(activity, combatant, mode = 'normal') {
-    const actor = activity.actor;
-    const abilityKey = activity.ability || activity.item?.abilityMod || null;
-    const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
-    const hasMod = Number.isFinite(mod);
-
-    const die = mode === 'advantage' ? '2d20kh' : mode === 'disadvantage' ? '2d20kl' : '1d20';
-    const roll = new Roll(hasMod ? `${die} + @mod` : die, { mod });
-    await roll.evaluate();
-    const modeLabel = mode === 'advantage' ? ', Advantage' : mode === 'disadvantage' ? ', Disadvantage' : '';
-    const abilityLabel = (hasMod ? ` (${CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey}` : ' (flat d20') + modeLabel + ')';
-    const message = await roll.toMessage({
-        speaker: ChatMessage.getSpeaker({ actor }),
-        flavor: `${combatant.name} rolls for Initiative!${abilityLabel}`
-    });
-
-    await setInitiative(combatant, activityGroup(activity), roll.total, message?.id);
 }
 
 // 3 = support / no damage, 2 = ranged or spell damage, 1 = touch / melee damage.
@@ -706,47 +632,242 @@ async function setInitiative(combatant, group, total, chatMessageID) {
     if (chatMessageID) await combatant.setFlag(moduleID, 'chatMessageID', chatMessageID);
     // Remember who declared first, for the tracker's declaration order.
     if (!Number.isFinite(combatant.getFlag(moduleID, 'declaredAt'))) await combatant.setFlag(moduleID, 'declaredAt', Date.now());
-    const result = await combatant.update({ initiative: Number(initiativeString) });
-    focusChat(chatMessageID);
-    return result;
+    return combatant.update({ initiative: Number(initiativeString) });
 }
 
-// Asks Yes / No / Cancel, plus a situational advantage choice for effects the character sheet does not track.
-// Resolves to { choice: 'yes' | 'no' | 'cancel', mode: 'normal' | 'advantage' | 'disadvantage' }.
 async function updateInitiativeConfirmationDialog() {
-    const modeOf = (event, button) => button.form?.elements?.situationalMode?.value ?? 'normal';
     const res = await foundry.applications.api.DialogV2.wait({
         window: { title: 'Update Initiative?' },
-        content: `
-            <p>If you wish to use this action to declare your initiative select "Yes"</p>
-            <div class="form-group">
-                <label>Situational roll</label>
-                <select name="situationalMode">
-                    <option value="normal" selected>Normal</option>
-                    <option value="advantage">Advantage</option>
-                    <option value="disadvantage">Disadvantage</option>
-                </select>
-            </div>
-            <p class="hint">Use this for anything affecting the roll that isn't set up on the character.
-            It combines with any advantage or disadvantage the character already has.</p>`,
+        content: '<p>If you wish to use this action to declare your initiative select "Yes"</p>',
         buttons: [
-            { action: 'yes', label: 'Yes', default: true, callback: (e, b) => ({ choice: 'yes', mode: modeOf(e, b) }) },
-            { action: 'no', label: 'No', callback: (e, b) => ({ choice: 'no', mode: modeOf(e, b) }) },
-            { action: 'cancel', label: 'Cancel', callback: () => ({ choice: 'cancel', mode: 'normal' }) }
+            { action: 'yes', label: 'Yes', default: true },
+            { action: 'no', label: 'No' },
+            { action: 'cancel', label: 'Cancel' }
         ],
         rejectClose: false
     });
-    return res ?? { choice: 'cancel', mode: 'normal' };
+    return res ?? 'cancel';
 }
 
-// Adds a situational advantage / disadvantage to a dnd5e d20 roll configuration.
-function applyAdvantageMode(config, mode) {
-    if (mode !== 'advantage' && mode !== 'disadvantage') return config;
-    config.rolls = config.rolls?.length ? config.rolls : [{ options: {} }];
-    config.rolls[0].options ??= {};
-    config.rolls[0].options[mode] = true;
-    return config;
+/* ------------------------------------------------------------------ */
+/*  The creature's turn: movement, roll mode, then the stored rolls    */
+/* ------------------------------------------------------------------ */
+
+Hooks.on('combatTurnChange', async combat => {
+    const combatant = combat.combatant;
+    if (!combatant) return;
+    if (game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
+    await turnPrompt(combatant);
+});
+
+async function turnPrompt(combatant) {
+    const tokenDoc = combatant.token;
+    const plan = tokenDoc?.getFlag(moduleID, 'plan');
+    const hasPlan = !!plan?.points?.length && plan.userId === game.user.id;
+    const mine = getDeferred(combatant).filter(e => e.userId === game.user.id);
+    if (!hasPlan && !mine.length) return;
+
+    const fields = [];
+    if (hasPlan) fields.push(`
+        <div class="form-group"><label>Movement</label>
+            <select name="movement">
+                <option value="plan" selected>Use planned path</option>
+                <option value="free">Move elsewhere</option>
+            </select></div>`);
+    if (mine.length) fields.push(`
+        <div class="form-group"><label>Roll</label>
+            <select name="rollMode">
+                <option value="default" selected>System default</option>
+                <option value="normal">Normal</option>
+                <option value="advantage">Advantage</option>
+                <option value="disadvantage">Disadvantage</option>
+            </select></div>
+        <p class="hint">Applies to the attack or check you declared. Anything other than System default
+        replaces whatever advantage or disadvantage the system would have applied.</p>`);
+
+    const answer = await foundry.applications.api.DialogV2.wait({
+        window: { title: `${combatant.name}'s turn` },
+        content: fields.join(''),
+        buttons: [{
+            action: 'go', label: 'Continue', default: true,
+            callback: (event, button) => ({
+                movement: button.form?.elements?.movement?.value ?? 'plan',
+                rollMode: button.form?.elements?.rollMode?.value ?? 'default'
+            })
+        }],
+        rejectClose: false
+    });
+    const { movement = 'plan', rollMode = 'default' } = answer ?? {};
+
+    if (hasPlan) {
+        await tokenDoc.unsetFlag(moduleID, 'plan');
+        if (movement === 'plan') await playPlannedMove(tokenDoc, plan);
+    }
+    if (mine.length) await runDeferred(combatant, mine, rollMode);
 }
+
+async function runDeferred(combatant, entries, mode) {
+    const done = new Set(entries.map(e => e.id));
+    const remaining = getDeferred(combatant).filter(e => !done.has(e.id));
+    if (remaining.length) await combatant.setFlag(moduleID, 'deferred', remaining);
+    else await combatant.unsetFlag(moduleID, 'deferred');
+
+    advOverride = mode === 'default' ? null : mode;
+    deferredRun = true;
+    try {
+        for (const entry of entries) {
+            if (entry.type === 'attack') {
+                const activity = fromUuidSync(entry.activityUuid);
+                if (!activity) continue;
+                const messageConfig = { create: false };
+                if (entry.messageId) messageConfig.data = { system: { origin: entry.messageId } };
+                // The result is written into the action's card instead of posting another message.
+                const rolls = await activity.rollAttack({}, { configure: false }, messageConfig);
+                const roll = rolls?.[0];
+                if (roll && entry.messageId) {
+                    await setCardFlag(entry.messageId, 'attack', {
+                        total: roll.total,
+                        formula: roll.formula,
+                        mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
+                        crit: !!roll.isCritical,
+                        fumble: !!roll.isFumble
+                    });
+                }
+            } else {
+                const rolls = await combatant.actor?.[entry.fn]?.(entry.config, { configure: false },
+                    { data: { flags: { [moduleID]: { initiative: entry.init } } } });
+                const id = (Array.isArray(rolls) ? rolls[0] : rolls)?.parent?.id;
+                if (id) focusChat(id);
+            }
+        }
+    } finally {
+        deferredRun = false;
+        advOverride = null;
+    }
+}
+
+// The turn prompt's roll mode replaces what the system worked out for the rolls built during runDeferred.
+Hooks.on('dnd5e.postRollConfiguration', rolls => {
+    if (!advOverride) return;
+    const ADV = CONFIG.Dice.D20Roll.ADV_MODE;
+    const value = advOverride === 'advantage' ? ADV.ADVANTAGE : advOverride === 'disadvantage' ? ADV.DISADVANTAGE : ADV.NORMAL;
+    for (const roll of rolls) {
+        if (!(roll instanceof CONFIG.Dice.D20Roll)) continue;
+        roll.options.advantageMode = value;
+        try { // in case dnd5e already applied the advantage it worked out
+            if (roll.options.configured) { roll.d20?.applyAdvantage?.(value); roll.resetFormula?.(); }
+        } catch { /* nothing more to do */ }
+    }
+});
+
+/* ------------------------------------------------------------------ */
+/*  Damage: rolled from the card, with the result put in the card      */
+/* ------------------------------------------------------------------ */
+
+// Blocks the damage button while the attack is still waiting for the creature's turn.
+// Otherwise the damage dialog asks Critical or Normal, and the result replaces the button in the card.
+async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
+    const activity = this;
+    const combatant = getCombatantFor(activity.actor);
+    const waiting = combatant && isDeclaring(game.combat)
+        && getDeferred(combatant).some(e => e.type === 'attack' && e.activityUuid === activity.uuid);
+    if (waiting) {
+        ui.notifications.info(`${activity.item.name}: the attack and damage are saved until ${combatant.name}'s turn in initiative.`);
+        return;
+    }
+
+    const cardId = config.event?.target?.closest?.('[data-message-id]')?.dataset?.messageId;
+    if (!cardId || !game.messages.has(cardId)) return wrapped(config, dialog, message);
+
+    message.create = false; // no separate damage message
+    const rolls = await wrapped(config, dialog, message);
+    if (rolls?.length) {
+        await setCardFlag(cardId, 'damage', {
+            total: rolls.reduce((sum, r) => sum + (r.total ?? 0), 0),
+            formula: rolls.map(r => r.formula).join(' + '),
+            types: rolls.map(r => r.options?.type).filter(Boolean),
+            crit: rolls.some(r => r.isCritical)
+        });
+    }
+    return rolls;
+}
+
+// Writes a flag on a chat card. Players may not own the card, so fall back to the GM.
+async function setCardFlag(messageId, key, value) {
+    const msg = game.messages.get(messageId);
+    if (!msg) return;
+    try {
+        await msg.setFlag(moduleID, key, value);
+    } catch {
+        if (socket) await socket.executeAsGM('setCardFlag', messageId, key, value);
+    }
+}
+
+// Draw the initiative, attack and damage results inside the action's own chat card.
+Hooks.on('renderChatMessageHTML', (message, html) => {
+    const f = message.flags?.[moduleID];
+    if (!f || !(f.initiative || f.attack || f.damage)) return;
+    const el = html instanceof HTMLElement ? html : html?.[0];
+    if (!el) return;
+
+    const swapButton = (action, markup) => {
+        const button = el.querySelector(`[data-action="${action}"]`);
+        if (!button) return false;
+        const result = document.createElement('div');
+        result.className = `${moduleID}-result`;
+        result.style.cssText = 'text-align:center;padding:2px 4px;';
+        result.innerHTML = markup;
+        button.replaceWith(result);
+        return true;
+    };
+
+    const lines = [];
+    if (f.initiative) {
+        const i = f.initiative;
+        lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong></div>`);
+    }
+    if (f.attack) {
+        const a = f.attack;
+        const mode = a.mode === 'advantage' ? ' (Advantage)' : a.mode === 'disadvantage' ? ' (Disadvantage)' : '';
+        const note = a.crit ? ' Critical!' : a.fumble ? ' Fumble!' : '';
+        const markup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}`;
+        if (!swapButton('rollAttack', markup)) lines.push(`<div>${markup}</div>`);
+    }
+    if (f.damage) {
+        const d = f.damage;
+        const markup = `<strong>Damage</strong>${d.crit ? ' (Critical)' : ''}: ${d.formula} = <strong>${d.total}</strong>${d.types.length ? ` ${d.types.join(', ')}` : ''}`;
+        if (!swapButton('rollDamage', markup)) lines.push(`<div>${markup}</div>`);
+    }
+    if (lines.length) {
+        const block = document.createElement('div');
+        block.className = `${moduleID}-lines`;
+        block.style.cssText = 'padding:4px 6px;';
+        block.innerHTML = lines.join('');
+        (el.querySelector('.message-content') ?? el).append(block);
+    }
+});
+
+/* ------------------------------------------------------------------ */
+/*  Bring everyone's chat to a message                                 */
+/* ------------------------------------------------------------------ */
+
+function showMessage(id, tries = 0) {
+    if (!id) return;
+    const el = ui.chat?.element?.querySelector(`li[data-message-id="${id}"]`);
+    if (!el) { // message may not be drawn yet, or this user may not be allowed to see it
+        if (tries < 10) setTimeout(() => showMessage(id, tries + 1), 200);
+        return;
+    }
+    ui.sidebar?.activateTab?.('chat');
+    el.scrollIntoView({ block: 'center' });
+}
+
+function focusChat(messageId) {
+    if (!messageId || !game.settings.get(moduleID, 'focusChat')) return;
+    if (socket) socket.executeForEveryone('showMessage', messageId);
+    else showMessage(messageId);
+}
+
 
 function getGroupingKey() {
     return null;
@@ -927,25 +1048,8 @@ async function drawPlans() {
     }
 }
 
-// On the creature's turn: play the plan, or move freely.
-async function promptPlannedMove(combatant) {
-    const tokenDoc = combatant.token;
-    const plan = tokenDoc?.getFlag(moduleID, 'plan');
-    if (!plan?.points?.length || plan.userId !== game.user.id) return;
-
-    const choice = await foundry.applications.api.DialogV2.wait({
-        window: { title: `${combatant.name}'s turn: planned movement` },
-        content: '<p>You planned a path during the declaration round. Use it now, or move somewhere else?</p>',
-        buttons: [
-            { action: 'plan', label: 'Use planned path', default: true },
-            { action: 'free', label: 'Move elsewhere' }
-        ],
-        rejectClose: false
-    });
-
-    await tokenDoc.unsetFlag(moduleID, 'plan');
-    if (choice !== 'plan') return;
-
+// Play out a planned path as if the player had just finished dragging the token.
+async function playPlannedMove(tokenDoc, plan) {
     planBypass = true;
     try {
         const waypoints = plan.points.map(p => ({ x: p.x, y: p.y }));
