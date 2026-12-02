@@ -59,6 +59,16 @@ Hooks.once('init', () => {
         default: 0
     });
 
+    game.settings.register(moduleID, 'showDescriptions', {
+        name: 'Show Action Descriptions in Chat',
+        hint: 'Open the description on action chat cards, and fill it in from the item if the card has none. This setting applies to your own computer only.',
+        scope: 'client',
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: () => ui.chat?.render?.()
+    });
+
     game.settings.register(moduleID, 'focusChat', {
         name: 'Show Initiative Rolls in Chat',
         hint: 'When someone declares their initiative, scroll everyone\'s chat to that roll.',
@@ -84,6 +94,7 @@ Hooks.once('socketlib.ready', () => {
     socket.register('showMessage', showMessage);
     socket.register('promoteNext', promoteNext);
     socket.register('setCardFlag', setCardFlag);
+    socket.register('promptSave', promptSave);
 });
 
 Hooks.once('ready', () => {
@@ -526,6 +537,14 @@ async function declareActivity(activity, combatant, cardId) {
         : activityGroup(activity);
     await setInitiative(combatant, group, init.total, cardId);
     if (cardId) await setCardFlag(cardId, 'initiative', init);
+
+    // An effect that forces a saving throw: the targets are asked to roll it on this creature's turn.
+    if (activity.type === 'save') {
+        await addDeferred(combatant, {
+            type: 'save', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId ?? null,
+            targets: [...game.user.targets].map(t => t.document.uuid)
+        });
+    }
 }
 
 async function useActivity(wrapped, ...args) {
@@ -706,7 +725,8 @@ async function turnPrompt(combatant) {
                 <option value="plan" selected>Use planned path</option>
                 <option value="free">Move elsewhere</option>
             </select></div>`);
-    if (mine.length) fields.push(`
+    const needsRollMode = mine.some(e => e.type !== 'save'); // saves are rolled by the targets, not by this creature
+    if (needsRollMode) fields.push(`
         <div class="form-group"><label>Roll</label>
             <select name="rollMode">
                 <option value="default" selected>System default</option>
@@ -717,7 +737,7 @@ async function turnPrompt(combatant) {
         <p class="hint">Applies to the attack or check you declared. Anything other than System default
         replaces whatever advantage or disadvantage the system would have applied.</p>`);
 
-    const answer = await foundry.applications.api.DialogV2.wait({
+    const answer = fields.length ? await foundry.applications.api.DialogV2.wait({
         window: { title: `${combatant.name}'s turn` },
         content: fields.join(''),
         buttons: [{
@@ -728,7 +748,7 @@ async function turnPrompt(combatant) {
             })
         }],
         rejectClose: false
-    });
+    }) : null;
     const { movement = 'plan', rollMode = 'default' } = answer ?? {};
 
     if (hasPlan) {
@@ -746,9 +766,12 @@ async function runDeferred(combatant, entries, mode) {
 
     advOverride = mode === 'default' ? null : mode;
     deferredRun = true;
+    const saves = [];
     try {
         for (const entry of entries) {
-            if (entry.type === 'attack') {
+            if (entry.type === 'save') {
+                saves.push(entry); // handled after the loop, so the roll-mode override can't touch other creatures' saves
+            } else if (entry.type === 'attack') {
                 const activity = fromUuidSync(entry.activityUuid);
                 if (!activity) continue;
                 const messageConfig = { create: false };
@@ -776,6 +799,60 @@ async function runDeferred(combatant, entries, mode) {
         deferredRun = false;
         advOverride = null;
     }
+    for (const entry of saves) await requestSaves(combatant, entry);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Saving throws forced by an action                                  */
+/* ------------------------------------------------------------------ */
+
+// On the acting creature's turn, ask each target's owner to roll the save the action calls for.
+async function requestSaves(combatant, entry) {
+    const activity = fromUuidSync(entry.activityUuid);
+    if (!activity) return;
+    const targets = entry.targets?.length ? entry.targets : [...game.user.targets].map(t => t.document.uuid);
+    if (!targets.length) {
+        ui.notifications.warn(`${activity.item.name}: no targets were selected, so no saving throws were requested.`);
+        return;
+    }
+    const payloadBase = {
+        activityUuid: entry.activityUuid,
+        cardId: entry.messageId,
+        ability: activity.save?.ability?.first?.() ?? activity.ability ?? null,
+        dc: activity.save?.dc?.value ?? null,
+        attacker: combatant.name,
+        action: activity.item.name
+    };
+    for (const tokenUuid of targets) {
+        const actor = fromUuidSync(tokenUuid)?.actor;
+        if (!actor) continue;
+        const owners = game.users.filter(u => u.active && !u.isGM && actor.testUserPermission(u, 'OWNER')).map(u => u.id);
+        const recipients = owners.length ? owners : game.users.filter(u => u.active && u.isGM).map(u => u.id);
+        const payload = { ...payloadBase, tokenUuid };
+        if (recipients.includes(game.user.id)) await promptSave(payload);
+        else if (socket) socket.executeForUsers('promptSave', recipients, payload);
+    }
+}
+
+// Runs on the target's owner: explain the effect and roll the save.
+async function promptSave(p) {
+    const tokenDoc = fromUuidSync(p.tokenUuid);
+    const actor = tokenDoc?.actor;
+    if (!actor) return;
+    const abilityLabel = CONFIG.DND5E.abilities[p.ability]?.label ?? p.ability ?? 'saving throw';
+    const go = await foundry.applications.api.DialogV2.wait({
+        window: { title: `${tokenDoc.name}: saving throw` },
+        content: `<p><strong>${p.attacker}</strong> uses <strong>${p.action}</strong>.
+            ${tokenDoc.name} must make a <strong>${abilityLabel}</strong> saving throw${p.dc ? ` (DC ${p.dc})` : ''}.</p>`,
+        buttons: [{ action: 'roll', label: 'Roll Save', default: true }],
+        rejectClose: false
+    });
+    if (go !== 'roll') return;
+
+    const activity = fromUuidSync(p.activityUuid);
+    const data = { speaker: ChatMessage.getSpeaker({ actor, scene: canvas.scene, token: tokenDoc }) };
+    if (activity && p.cardId) data.system = { ...activity.messageSources, origin: p.cardId };
+    await actor.rollSavingThrow({ ability: p.ability, target: p.dc ?? undefined }, {}, { data });
 }
 
 // The turn prompt's roll mode replaces what the system worked out for the rolls built during runDeferred.
@@ -1096,5 +1173,47 @@ async function playPlannedMove(tokenDoc, plan) {
         for (const p of waypoints) await tokenDoc.update({ x: p.x, y: p.y }, { animate: true });
     } finally {
         planBypass = false;
+    }
+}
+
+
+/* ------------------------------------------------------------------ */
+/*  Action descriptions in chat                                        */
+/* ------------------------------------------------------------------ */
+
+// Open any collapsed description on an action card. If the card has no description text, fill it in from the item.
+Hooks.on('renderChatMessageHTML', (message, html) => {
+    if (!game.settings.get(moduleID, 'showDescriptions')) return;
+    const el = html instanceof HTMLElement ? html : html?.[0];
+    if (!el) return;
+
+    const parts = el.querySelectorAll('.card-header, .card-description, .description.collapsible');
+    if (!parts.length) return; // not an action card
+    parts.forEach(part => part.classList.remove('collapsed'));
+
+    const box = el.querySelector('.card-description');
+    if (box?.textContent.trim() || el.querySelector(`.${moduleID}-description`)) return;
+    addItemDescription(message, el, box);
+});
+
+async function addItemDescription(message, el, box) {
+    try {
+        const item = message.getAssociatedItem?.();
+        const raw = item?.system?.description?.value;
+        if (!raw) return;
+        if (item.system.identified === false && !game.user.isGM) return; // don't give away unidentified items
+
+        const enrich = foundry.applications?.ux?.TextEditor?.implementation?.enrichHTML ?? TextEditor.enrichHTML;
+        const text = await enrich.call(foundry.applications?.ux?.TextEditor?.implementation ?? TextEditor, raw, {
+            rollData: item.getRollData?.() ?? {}, relativeTo: item, secrets: item.isOwner
+        });
+        if (el.querySelector(`.${moduleID}-description`)) return;
+        const block = document.createElement('div');
+        block.className = `${moduleID}-description`;
+        block.style.cssText = 'padding:4px 6px;';
+        block.innerHTML = text;
+        (box ?? el.querySelector('.message-content') ?? el).append(block);
+    } catch (err) {
+        console.warn(`${moduleID} | could not add the description to a chat card`, err);
     }
 }
