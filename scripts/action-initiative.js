@@ -21,6 +21,7 @@ Hooks.once('init', () => {
         libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, rollWithDeclaration, 'WRAPPER');
     }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
+    libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
     libWrapper.register(moduleID, 'foundry.applications.sidebar.tabs.CombatTracker.prototype._getEntryContextOptions', newCombatantEntryOptions, 'WRAPPER');
 
     game.settings.register(moduleID, 'timerDuration', {
@@ -71,6 +72,7 @@ Hooks.once('socketlib.ready', () => {
     socket = socketlib.registerModule(moduleID);
     socket.register('startTimer', startTimer);
     socket.register('showMessage', showMessage);
+    socket.register('promoteNext', promoteNext);
 });
 
 Hooks.once('ready', () => {
@@ -115,7 +117,16 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
         const combatantID = combatantLi.dataset.combatantId;
         const combatant = game.combat.combatants.get(combatantID);
         const initiative = combatant.initiative;
-        const initativeRevealed = combatant.isOwner || combatant.getFlag(moduleID, 'initiativeRevealed');
+        const acted = hasActed(combatant);
+        const initativeRevealed = combatant.isOwner || acted || combatant.getFlag(moduleID, 'initiativeRevealed');
+
+        // Players don't learn which creatures the NPCs are until it's their turn.
+        if (!game.user.isGM && !combatant.hasPlayerOwner && !acted && !combatant.isOwner) {
+            const nameEl = combatantLi.querySelector('.token-name strong, .token-name .name, .token-name');
+            if (nameEl) nameEl.innerText = 'Unknown creature';
+            const imgEl = combatantLi.querySelector('img.token-image');
+            if (imgEl) imgEl.src = 'icons/svg/mystery-man.svg';
+        }
 
         const initiativeGroup = (initiative === null || !initativeRevealed) ? 'none' : initiative >= 3 ? 'called' : initiative > 2 ? 'ranged' : 'melee';
         const backgroundColorMap = {
@@ -134,9 +145,7 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
             const initString = String(initiative);
             const newText = initString.includes('.') ? initString.split('.')[1].padEnd(2, '0') : initString;
 
-            const isOwner = combatant.players.some(u => u.isOwner);
-
-            if (combatant.getFlag(moduleID, 'initiativeRevealed') || isOwner || game.user.isGM) initiativeDiv.innerText = newText;
+            if (initativeRevealed || game.user.isGM) initiativeDiv.innerText = newText;
             else initiativeDiv.innerText = '?';
 
 
@@ -157,45 +166,43 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
         }
     }
 
-    if (!game.settings.get(moduleID, 'enableHideInitiative')) return;
-
-    if (!game.user.isGM) {
-        const combatantLiNodeList = combatantOl.querySelectorAll('li');
-        const combatantArr = Array.prototype.slice.call(combatantLiNodeList, 0);
-
-        combatantArr.sort((a, b) => {
-            const combatantA = game.combat.combatants.get(a.dataset.combatantId);
-            const combatantB = game.combat.combatants.get(b.dataset.combatantId);
-
-            const aOwner = combatantA.players.some(u => u.isOwner);
-            const bOwner = combatantB.players.some(u => u.isOwner);
-
-            const aInitiativeRevealed = combatantA.getFlag(moduleID, 'initiativeRevealed') || aOwner;
-            const bInitiativeRevealed = combatantB.getFlag(moduleID, 'initiativeRevealed') || bOwner;
-
-            if (!aInitiativeRevealed && !bInitiativeRevealed) return combatantA.name.localeCompare(combatantB.name);
-
-            if (!aInitiativeRevealed) return 1;
-
-            if (!bInitiativeRevealed) return -1;
-
-        });
-
-        combatantArr.forEach(n => n.parentNode.append(n));
-
+    // Round phase: who has declared so far, and (for the GM) the button that starts the round.
+    const combat = game.combat;
+    if (combat?.started) {
+        const phaseDiv = document.createElement('div');
+        phaseDiv.classList.add(`${moduleID}-phase`);
+        phaseDiv.style.cssText = 'display:flex;justify-content:center;align-items:center;gap:0.5em;margin:2px 0;';
+        if (phaseOf(combat) === 'declare') {
+            const declared = combat.combatants.filter(c => Number.isFinite(c.getFlag(moduleID, 'declaredAt'))).length;
+            const label = document.createElement('span');
+            label.innerText = `Declaring actions: ${declared}/${combat.combatants.size}`;
+            phaseDiv.appendChild(label);
+            if (game.user.isGM) {
+                const startButton = document.createElement('button');
+                startButton.type = 'button';
+                startButton.style.cssText = 'width:auto;flex:0 0 auto;line-height:1.4;';
+                startButton.innerText = 'Start Round';
+                startButton.addEventListener('click', () => activateRound(combat));
+                phaseDiv.appendChild(startButton);
+            }
+        } else {
+            phaseDiv.innerText = 'Round in progress';
+        }
+        header.prepend(phaseDiv);
     }
-
 });
 
+// The old behaviour jumped to turn 0 once everyone had rolled. The GM's Start Round button does that now.
 Hooks.on('updateCombatant', (combatant, data, context, id) => {
     if (game.user.id !== game.users.find(u => u.active && u.isGM)?.id) return;
 
     if (combatant[moduleID]) return combatant[moduleID] = false;
 
-    const combat = context.parent;
-    const { turns } = combat;
-    const allRolled = turns.every(t => t.initiative);
-    if (allRolled) return combat.update({ turn: 0 });
+    const combat = combatant.parent;
+    if (data.initiative === undefined || !combat?.started || phaseOf(combat) !== 'declare') return;
+    if (combat.turns.every(t => t.initiative) && combat.turns.length) {
+        ui.notifications.info('Everyone has declared. Press Start Round in the combat tracker when you are ready.');
+    }
 });
 
 Hooks.on('combatRound', (combat, updateData, updateOptions) => onRoundStart(combat));
@@ -281,10 +288,12 @@ async function onRoundStart(combat) {
         await game.settings.set(moduleID, 'timerStartTime', 0);
         await game.settings.set(moduleID, 'timerCurrentTime', 0);
         await combat.resetAll();
-        const promises = [];
+        const promises = [combat.setFlag(moduleID, 'phase', 'declare')];
         game.combat.combatants.forEach(c => {
             promises.push(c.setFlag(moduleID, 'initiativeRevealed', false));
             if (c.getFlag(moduleID, 'pendingDamage')) promises.push(c.unsetFlag(moduleID, 'pendingDamage'));
+            if (c.getFlag(moduleID, 'declaredAt') !== undefined) promises.push(c.unsetFlag(moduleID, 'declaredAt'));
+            if (c.getFlag(moduleID, 'actedIndex') !== undefined) promises.push(c.unsetFlag(moduleID, 'actedIndex'));
         });
         await Promise.all(promises);
         if (timerInterval) clearInterval(timerInterval);
@@ -319,11 +328,91 @@ function startTimer() {
     }, 100);
 }
 
-function newSortCombatants(a, b) {
-    const ia = Number.isNumeric(a.initiative) ? a.initiative : Infinity;
-    const ib = Number.isNumeric(b.initiative) ? b.initiative : Infinity;
-    return (ib - ia) || (a.id > b.id ? 1 : -1);
+/* ------------------------------------------------------------------ */
+/*  Round phases: declare, then reveal one creature at a time          */
+/* ------------------------------------------------------------------ */
+/*
+ * Each round starts in the "declare" phase. The tracker lists creatures in the order they declared
+ * (undeclared ones last). When the GM presses Start Round the phase becomes "active". From then on the
+ * tracker shows, at the top, the creatures that have had their turn started, in initiative order. Each
+ * time a turn ends, the declared creature with the highest initiative among the rest is pulled up to
+ * the next spot. Everyone else stays in declaration order below, so the full order is never shown early.
+ */
 
+const phaseOf = combat => combat?.getFlag(moduleID, 'phase') ?? 'declare';
+const hasActed = combatant => Number.isFinite(combatant.getFlag(moduleID, 'actedIndex'));
+
+function newSortCombatants(a, b) {
+    const tie = a.id > b.id ? 1 : -1;
+    const ai = a.getFlag(moduleID, 'actedIndex');
+    const bi = b.getFlag(moduleID, 'actedIndex');
+    if (Number.isFinite(ai) && Number.isFinite(bi)) return (ai - bi) || tie;
+    if (Number.isFinite(ai)) return -1;
+    if (Number.isFinite(bi)) return 1;
+
+    const ad = a.getFlag(moduleID, 'declaredAt');
+    const bd = b.getFlag(moduleID, 'declaredAt');
+    if (Number.isFinite(ad) && Number.isFinite(bd)) return (ad - bd) || tie;
+    if (Number.isFinite(ad)) return -1;
+    if (Number.isFinite(bd)) return 1;
+    return (a.name ?? '').localeCompare(b.name ?? '') || tie;
+}
+
+// GM only: move the not-yet-acted creature with the highest initiative up to the next spot.
+async function promoteNext(combatId) {
+    const combat = game.combats.get(combatId);
+    if (!combat) return null;
+    const remaining = combat.combatants.filter(c => !hasActed(c));
+    if (!remaining.length) return null;
+    remaining.sort((a, b) => ((b.initiative ?? -Infinity) - (a.initiative ?? -Infinity)) || (a.id > b.id ? 1 : -1));
+    const next = remaining[0];
+    await next.setFlag(moduleID, 'actedIndex', combat.combatants.size - remaining.length);
+    return next.id;
+}
+
+// GM presses Start Round.
+async function activateRound(combat) {
+    await combat.setFlag(moduleID, 'phase', 'active');
+    await promoteNext(combat.id);
+    await combat.update({ turn: 0 });
+    if (combat.combatant) await revealMessagesFor(combat.combatant); // harmless if the turn-change hook already did
+}
+
+// Ending a turn first pulls the next creature up the list, then Foundry moves on to it.
+async function nextTurnWrapper(wrapped, ...args) {
+    if (phaseOf(this) === 'active') {
+        if (game.user.isGM) await promoteNext(this.id);
+        else if (socket) await socket.executeAsGM('promoteNext', this.id);
+    }
+    return wrapped(...args);
+}
+
+/* Chat: while declaring, a creature's rolls and cards are whispered to the GM (and the roller). */
+Hooks.on('preCreateChatMessage', message => {
+    const combat = game.combat;
+    if (!combat?.started || phaseOf(combat) !== 'declare') return;
+    if (message.whisper?.length) return;
+    if (!(message.rolls?.length || (message.type && message.type !== 'base'))) return;
+
+    const actorId = message.speaker?.actor;
+    const combatant = actorId ? combat.combatants.find(c => c.actorId === actorId) : null;
+    if (!combatant || hasActed(combatant)) return;
+
+    const gms = game.users.filter(u => u.isGM).map(u => u.id);
+    const author = message.author?.id ?? game.user.id;
+    message.updateSource({
+        whisper: [...new Set([...gms, author])],
+        [`flags.${moduleID}.hiddenFor`]: combatant.id
+    });
+});
+
+// When a creature's turn starts, its hidden messages are shown to everyone and the chat jumps to them.
+async function revealMessagesFor(combatant) {
+    const hidden = game.messages.filter(m => m.getFlag(moduleID, 'hiddenFor') === combatant.id);
+    for (const m of hidden) {
+        await m.update({ whisper: [], [`flags.${moduleID}.-=hiddenFor`]: null });
+    }
+    if (hidden.length) focusChat(hidden[hidden.length - 1].id);
 }
 
 async function drawTargets(wrapped) {
@@ -487,6 +576,7 @@ async function clearPendingDamage(combatant, activityUuid) {
 // When a turn starts, the player who made the attack is asked whether to roll its saved damage.
 Hooks.on('combatTurnChange', async combat => {
     const combatant = combat.combatant;
+    if (combatant && game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
     const pending = combatant?.getFlag(moduleID, 'pendingDamage');
     if (!pending?.length) return;
 
@@ -601,6 +691,8 @@ async function setInitiative(combatant, group, total, chatMessageID) {
     if (tiebreak && Number.isFinite(dex)) initiativeString += String(dex).padStart(2, '0');
 
     if (chatMessageID) await combatant.setFlag(moduleID, 'chatMessageID', chatMessageID);
+    // Remember who declared first, for the tracker's declaration order.
+    if (!Number.isFinite(combatant.getFlag(moduleID, 'declaredAt'))) await combatant.setFlag(moduleID, 'declaredAt', Date.now());
     const result = await combatant.update({ initiative: Number(initiativeString) });
     focusChat(chatMessageID);
     return result;
