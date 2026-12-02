@@ -37,6 +37,16 @@ Hooks.once('init', () => {
         }
     });
 
+    game.settings.register(moduleID, 'preplanMovement', {
+        name: 'Pre-plan Movement While Declaring',
+        hint: 'While your round is in the declaring phase, dragging your token records a planned move (shown as a ghost) instead of moving it. Turn this off on your own computer to move tokens normally.',
+        scope: 'client',
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: () => drawPlans()
+    });
+
     game.settings.register(moduleID, 'timerStartTime', {
         scope: 'world',
         type: Number,
@@ -294,6 +304,7 @@ async function onRoundStart(combat) {
             if (c.getFlag(moduleID, 'pendingDamage')) promises.push(c.unsetFlag(moduleID, 'pendingDamage'));
             if (c.getFlag(moduleID, 'declaredAt') !== undefined) promises.push(c.unsetFlag(moduleID, 'declaredAt'));
             if (c.getFlag(moduleID, 'actedIndex') !== undefined) promises.push(c.unsetFlag(moduleID, 'actedIndex'));
+            if (c.token?.getFlag(moduleID, 'plan')) promises.push(c.token.unsetFlag(moduleID, 'plan'));
         });
         await Promise.all(promises);
         if (timerInterval) clearInterval(timerInterval);
@@ -577,6 +588,7 @@ async function clearPendingDamage(combatant, activityUuid) {
 Hooks.on('combatTurnChange', async combat => {
     const combatant = combat.combatant;
     if (combatant && game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
+    if (combatant) await promptPlannedMove(combatant);
     const pending = combatant?.getFlag(moduleID, 'pendingDamage');
     if (!pending?.length) return;
 
@@ -796,4 +808,156 @@ function newCombatantEntryOptions(wrapped, ...args) {
     );
 
     return res;
+}
+
+
+/* ------------------------------------------------------------------ */
+/*  Pre-planned movement                                               */
+/* ------------------------------------------------------------------ */
+/*
+ * While a round is in the declaring phase, dragging a token you own does not move it. The drop spot is
+ * recorded as a waypoint on the token (flag "plan") and shown to everybody as a grey ghost, joined by a
+ * line with the distance. Right-click a ghost to remove it. When that creature's turn starts, its owner is
+ * asked whether to play out the planned path or move freely.
+ */
+
+let planBypass = false;       // true while the module itself is moving a token
+let planLayer = null;         // PIXI container holding the ghosts
+const GHOST_ALPHA = 0.45;
+
+function planningActive(tokenDoc) {
+    const combat = game.combat;
+    if (!combat?.started || phaseOf(combat) !== 'declare') return false;
+    if (!game.settings.get(moduleID, 'preplanMovement')) return false;
+    return !!combat.combatants.find(c => c.tokenId === tokenDoc.id);
+}
+
+Hooks.on('preUpdateToken', (tokenDoc, changes, options, userId) => {
+    if (planBypass || userId !== game.user.id) return;
+    if (!('x' in changes || 'y' in changes)) return;
+    if (!tokenDoc.isOwner || !planningActive(tokenDoc)) return;
+
+    const plan = foundry.utils.deepClone(tokenDoc.getFlag(moduleID, 'plan') ?? { userId: game.user.id, points: [] });
+    plan.userId = game.user.id;
+    plan.points.push({ x: changes.x ?? tokenDoc.x, y: changes.y ?? tokenDoc.y });
+    tokenDoc.setFlag(moduleID, 'plan', plan);
+    return false; // the token itself stays where it is
+});
+
+Hooks.on('canvasReady', () => drawPlans());
+Hooks.on('updateToken', (tokenDoc, changes) => {
+    if (foundry.utils.hasProperty(changes, `flags.${moduleID}`) || 'hidden' in changes) drawPlans();
+});
+Hooks.on('deleteToken', () => drawPlans());
+Hooks.on('canvasTearDown', () => { planLayer = null; });
+
+async function drawPlans() {
+    if (!canvas?.ready) return;
+    if (!planLayer || planLayer.destroyed) {
+        planLayer = new PIXI.Container();
+        planLayer.eventMode = 'passive';
+        canvas.interface.addChild(planLayer);
+    }
+    planLayer.removeChildren().forEach(c => c.destroy({ children: true }));
+
+    const size = canvas.grid.size;
+    for (const token of canvas.tokens.placeables) {
+        const doc = token.document;
+        const plan = doc.getFlag(moduleID, 'plan');
+        if (!plan?.points?.length) continue;
+        if (doc.hidden && !game.user.isGM) continue;
+
+        const w = doc.width * size, h = doc.height * size;
+        const centre = p => ({ x: p.x + w / 2, y: p.y + h / 2 });
+
+        // The path, from the real token through each planned spot.
+        const line = new PIXI.Graphics();
+        const route = [{ x: doc.x, y: doc.y }, ...plan.points];
+        line.lineStyle(3, 0xffffff, 0.7);
+        route.forEach((p, i) => { const c = centre(p); if (i === 0) line.moveTo(c.x, c.y); else line.lineTo(c.x, c.y); });
+        planLayer.addChild(line);
+
+        let texture = null;
+        try { texture = await foundry.canvas.loadTexture(doc.texture.src); } catch { /* ghost falls back to a plain disc */ }
+
+        plan.points.forEach((p, index) => {
+            const ghost = new PIXI.Container();
+            ghost.position.set(p.x, p.y);
+            ghost.alpha = GHOST_ALPHA;
+            let body;
+            if (texture) {
+                body = new PIXI.Sprite(texture);
+                body.width = w; body.height = h;
+                const grey = new PIXI.ColorMatrixFilter();
+                grey.desaturate();
+                body.filters = [grey];
+            } else {
+                body = new PIXI.Graphics().beginFill(0x888888).drawCircle(w / 2, h / 2, Math.min(w, h) / 2).endFill();
+            }
+            ghost.addChild(body);
+
+            // Total distance travelled so far, shown on the ghost.
+            let distance = '';
+            try {
+                const measured = canvas.grid.measurePath(route.slice(0, index + 2).map(pt => ({ x: pt.x, y: pt.y })));
+                distance = `${Math.round(measured.distance * 10) / 10} ${canvas.grid.units ?? ''}`.trim();
+            } catch { /* distance label is optional */ }
+            if (distance) {
+                const label = new PIXI.Text(distance, { fontSize: 22, fill: 0xffffff, stroke: 0x000000, strokeThickness: 4 });
+                label.anchor.set(0.5, 1);
+                label.position.set(w / 2, h);
+                ghost.addChild(label);
+            }
+
+            if (doc.isOwner) { // right-click removes this ghost
+                ghost.eventMode = 'static';
+                ghost.cursor = 'pointer';
+                ghost.hitArea = new PIXI.Rectangle(0, 0, w, h);
+                ghost.on('rightdown', event => {
+                    event.stopPropagation();
+                    const points = foundry.utils.deepClone(plan.points);
+                    points.splice(index, 1);
+                    if (points.length) doc.setFlag(moduleID, 'plan', { ...plan, points });
+                    else doc.unsetFlag(moduleID, 'plan');
+                });
+            }
+            planLayer.addChild(ghost);
+        });
+    }
+}
+
+// On the creature's turn: play the plan, or move freely.
+async function promptPlannedMove(combatant) {
+    const tokenDoc = combatant.token;
+    const plan = tokenDoc?.getFlag(moduleID, 'plan');
+    if (!plan?.points?.length || plan.userId !== game.user.id) return;
+
+    const choice = await foundry.applications.api.DialogV2.wait({
+        window: { title: `${combatant.name}'s turn: planned movement` },
+        content: '<p>You planned a path during the declaration round. Use it now, or move somewhere else?</p>',
+        buttons: [
+            { action: 'plan', label: 'Use planned path', default: true },
+            { action: 'free', label: 'Move elsewhere' }
+        ],
+        rejectClose: false
+    });
+
+    await tokenDoc.unsetFlag(moduleID, 'plan');
+    if (choice !== 'plan') return;
+
+    planBypass = true;
+    try {
+        const waypoints = plan.points.map(p => ({ x: p.x, y: p.y }));
+        if (typeof tokenDoc.move === 'function') {
+            try {
+                await tokenDoc.move(waypoints, { method: 'api', showRuler: true });
+                return;
+            } catch (err) {
+                console.warn(`${moduleID} | TokenDocument#move failed, moving step by step instead`, err);
+            }
+        }
+        for (const p of waypoints) await tokenDoc.update({ x: p.x, y: p.y }, { animate: true });
+    } finally {
+        planBypass = false;
+    }
 }
