@@ -240,17 +240,25 @@ Hooks.on('targetToken', async (user, targetedToken, isTargeted) => {
     }
 });
 
+// Hovering a token outlines the tokens it is targeting. (Drawn here, not with Foundry's private
+// _drawTarget, which no longer exists in V14.)
+let hoverRings = [];
 Hooks.on('hoverToken', (token, hoverIn) => {
-    const tokenDoc = token.document;
-    const targets = tokenDoc.getFlag(moduleID, 'targets') || [];
-    if (!targets.length) return;
+    for (const ring of hoverRings) ring.destroy();
+    hoverRings = [];
+    if (!hoverIn) return;
 
+    const targets = token.document.getFlag(moduleID, 'targets') || [];
     for (const targetUuid of targets) {
         const target = fromUuidSync(targetUuid)?.object;
         if (!target) continue;
 
-        if (hoverIn) target._drawTarget({ color: 'black' });
-        else target._refreshTarget();
+        const radius = Math.max(target.document.width, target.document.height) * canvas.grid.size / 2;
+        const ring = new PIXI.Graphics();
+        ring.lineStyle(4, 0x000000, 0.9);
+        ring.drawCircle(target.center.x, target.center.y, radius);
+        canvas.interface.addChild(ring);
+        hoverRings.push(ring);
     }
 });
 
@@ -432,6 +440,7 @@ async function revealMessagesFor(combatant) {
 
 async function drawTargets(wrapped) {
     await wrapped();
+    if (typeof this._drawEffect !== 'function') return; // not available in this Foundry version
 
     const promises = [];
     const targets = this.document.getFlag(moduleID, 'targets') || [];
@@ -525,6 +534,7 @@ async function useActivity(wrapped, ...args) {
     if (declaring || !combatant || !isDeclaring(game.combat) || !activationDeclares(activity)) return wrapped(...args);
 
     const choice = await updateInitiativeConfirmationDialog();
+    console.log(`${moduleID} | use ${activity.item?.name} (${activity.type}): answered "${choice}"`);
     if (choice === 'cancel') return;
 
     // dnd5e starts the attack roll from inside use(), so the decision must be recorded first.
@@ -550,9 +560,12 @@ async function useActivity(wrapped, ...args) {
 async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
     const combatant = getCombatantFor(activity.actor);
-    if (deferredRun || !combatant || !isDeclaring(game.combat) || !activationDeclares(activity)) {
-        return wrapped(config, dialog, message);
-    }
+    const passReason = deferredRun ? 'stored roll'
+        : !combatant ? 'not in combat'
+        : !isDeclaring(game.combat) ? 'round is not in the declaring phase'
+        : !activationDeclares(activity) ? `activation is "${activity.activation?.type}"` : null;
+    console.log(`${moduleID} | rollAttack for ${activity.item?.name}:`, passReason ? `passing through (${passReason})` : 'handling it');
+    if (passReason) return wrapped(config, dialog, message);
 
     const cardId = message?.data?.system?.origin
         ?? config.event?.target?.closest?.('[data-message-id]')?.dataset?.messageId ?? null;
@@ -569,7 +582,23 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
         await addDeferred(combatant, { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId });
         return null;
     }
+    // Answered No: roll now, with no roll window, and put the result in the action's card.
     dialog.configure = false;
+    if (cardId && game.messages.has(cardId)) {
+        message.create = false; // no separate attack message
+        const rolls = await wrapped(config, dialog, message);
+        const roll = rolls?.[0];
+        if (roll) {
+            await setCardFlag(cardId, 'attack', {
+                total: roll.total,
+                formula: roll.formula,
+                mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
+                crit: !!roll.isCritical,
+                fumble: !!roll.isFumble
+            });
+        }
+        return rolls;
+    }
     return wrapped(config, dialog, message);
 }
 
