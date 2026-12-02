@@ -599,6 +599,13 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
 
     if (choice === 'yes') {
         await addDeferred(combatant, { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId });
+        // Show the attack and damage rows on the card as "???" until the creature's turn.
+        if (cardId) {
+            await setCardFlag(cardId, 'pendingAttack', {
+                creature: combatant.name,
+                hasDamage: (activity.damage?.parts?.length ?? 0) > 0 || !!activity.item?.system?.properties?.has?.('amm')
+            });
+        }
         return null;
     }
     // Answered No: roll now, with no roll window, and put the result in the action's card.
@@ -915,7 +922,7 @@ async function setCardFlag(messageId, key, value) {
 // Draw the initiative, attack and damage results inside the action's own chat card.
 Hooks.on('renderChatMessageHTML', (message, html) => {
     const f = message.flags?.[moduleID];
-    if (!f || !(f.initiative || f.attack || f.damage)) return;
+    if (!f || !(f.initiative || f.attack || f.damage || f.pendingAttack)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) return;
 
@@ -935,23 +942,48 @@ Hooks.on('renderChatMessageHTML', (message, html) => {
         const i = f.initiative;
         lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong></div>`);
     }
+    // Attack row: the result, or "???" while the attack waits for the creature's turn.
+    const waiting = !!f.pendingAttack && !f.attack;
+    let attackMarkup = null;
     if (f.attack) {
         const a = f.attack;
         const mode = a.mode === 'advantage' ? ' (Advantage)' : a.mode === 'disadvantage' ? ' (Disadvantage)' : '';
         const note = a.crit ? ' Critical!' : a.fumble ? ' Fumble!' : '';
-        const markup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}`;
-        if (!swapButton('rollAttack', markup)) lines.push(`<div>${markup}</div>`);
+        attackMarkup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}`;
+    } else if (waiting) {
+        attackMarkup = `<strong>Attack</strong>: <strong>???</strong> <em>(rolled on ${f.pendingAttack.creature}'s turn)</em>`;
     }
+    if (attackMarkup && !swapButton('rollAttack', attackMarkup)) lines.push(`<div>${attackMarkup}</div>`);
+
+    // Damage row: the result, "???" until the attack has been rolled, then a Damage button.
+    let damageMarkup = null;
     if (f.damage) {
         const d = f.damage;
-        const markup = `<strong>Damage</strong>${d.crit ? ' (Critical)' : ''}: ${d.formula} = <strong>${d.total}</strong>${d.types.length ? ` ${d.types.join(', ')}` : ''}`;
-        if (!swapButton('rollDamage', markup)) lines.push(`<div>${markup}</div>`);
+        damageMarkup = `<strong>Damage</strong>${d.crit ? ' (Critical)' : ''}: ${d.formula} = <strong>${d.total}</strong>${d.types.length ? ` ${d.types.join(', ')}` : ''}`;
+    } else if (waiting && f.pendingAttack.hasDamage) {
+        damageMarkup = '<strong>Damage</strong>: <strong>???</strong> <em>(rolled after the attack)</em>';
     }
-    if (lines.length) {
+    if (damageMarkup && !swapButton('rollDamage', damageMarkup)) lines.push(`<div>${damageMarkup}</div>`);
+
+    const needsDamageButton = !!f.attack && !f.damage && !!f.pendingAttack?.hasDamage && message.isOwner
+        && !el.querySelector('[data-action="rollDamage"]');
+
+    if (lines.length || needsDamageButton) {
         const block = document.createElement('div');
         block.className = `${moduleID}-lines`;
         block.style.cssText = 'padding:4px 6px;';
         block.innerHTML = lines.join('');
+        if (needsDamageButton) { // dnd5e's own Damage button isn't on this card, so supply one
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `${moduleID}-damage`;
+            button.innerHTML = '<i class="fa-solid fa-burst"></i> Damage';
+            button.addEventListener('click', event => {
+                event.preventDefault();
+                message.getAssociatedActivity?.()?.rollDamage({ event }, {});
+            });
+            block.append(button);
+        }
         (el.querySelector('.message-content') ?? el).append(block);
     }
 });
