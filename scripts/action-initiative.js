@@ -9,8 +9,16 @@ let socket;
 Hooks.once('init', () => {
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype._sortCombatants', newSortCombatants, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Token.objectClass.prototype._drawEffects', drawTargets, 'WRAPPER');
-    libWrapper.register(moduleID, 'CONFIG.Item.documentClass.prototype.use', useItem, 'MIXED');
-    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'MIXED');
+    // Every activity type except Cast and Forward (they hand over to another activity, which prompts itself).
+    for (const [type, cfg] of Object.entries(CONFIG.DND5E.activityTypes)) {
+        if (['cast', 'forward'].includes(type)) continue;
+        libWrapper.register(moduleID, `CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'WRAPPER');
+    }
+    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'WRAPPER');
+    // Skills, tools, ability checks and saving throws.
+    for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
+        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, rollWithDeclaration, 'WRAPPER');
+    }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'foundry.applications.sidebar.tabs.CombatTracker.prototype._getEntryContextOptions', newCombatantEntryOptions, 'WRAPPER');
 
@@ -178,71 +186,6 @@ Hooks.on('updateCombatant', (combatant, data, context, id) => {
 
 Hooks.on('combatRound', (combat, updateData, updateOptions) => onRoundStart(combat));
 
-Hooks.on('dnd5e.postUseActivity', async (activity, usageConfig, results) => {
-    const item = fromUuidSync(activity.item.uuid);
-    if (!item.getFlag(moduleID, 'updateInitiative')) return;
-    if (game.user.id !== item.getFlag(moduleID, 'updateInitiative')) return;
-    await item.unsetFlag(moduleID, 'updateInitiative');
-
-    const { actor } = item;
-    if (!actor.inCombat) return;
-    if (item.hasAttack) return;
-
-    if (item.hasDamage || item.type === 'spell' || item.hasSave) {
-        const spellAbl = actor.system.attributes.spellcasting || item.system.save.ability;
-        const spellMod = actor.system.abilities[spellAbl]?.mod;
-        if (spellMod !== undefined) {
-            const token = actor.getActiveTokens(false, true)[0];
-            const combatant = token?.combatant;
-            if (combatant) {
-                const roll = new game.system.dice.D20Roll('d20 + @spellMod', { spellMod });
-                const chatData = {
-                    user: game.user.id,
-                    speaker: ChatMessage.getSpeaker({ actor }),
-                    flavor: `${token.name} rolls for Initiatve!`
-                };
-                const chatMessage = await roll.toMessage(chatData);
-                let initiativeString = ``;
-                if (item.isHealing || !item.hasDamage) initiativeString += '3.';
-                else if (item.system.range.units === 'touch') initiativeString += '1.';
-                else initiativeString += '2.';
-                initiativeString += `${roll.total}`.padStart(2, '0');
-                if (game.settings.get('dnd5e', 'initiativeDexTiebreaker')) initiativeString += `${actor.system.abilities.dex.value}`.padStart(2, '0');
-
-                item.updateInitiative = false;
-                await combatant.setFlag(moduleID, 'chatMessageID', chatMessage.id);
-                return combatant.update({ initiative: Number(initiativeString) });
-            }
-        }
-    }
-});
-
-Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
-    const item = fromUuidSync(data.subject?.item.uuid);
-    const roll = rolls[0];
-    if (!item || !roll) return;
-
-    if (!item.getFlag(moduleID, 'updateInitiative')) return;
-    if (game.user.id !== item.getFlag(moduleID, 'updateInitiative')) return;
-
-    await item.unsetFlag(moduleID, 'updateInitiative');
-
-    const isRanged = data.subject.attack.type.value === 'ranged'
-    let initiativeString = isRanged ? '2.' : '1.';
-    initiativeString += `${roll.total}`.padStart(2, '0');
-    const { actor } = item;
-    if (actor && game.settings.get('dnd5e', 'initiativeDexTiebreaker')) initiativeString += `${actor.system.abilities.dex.value}`.padStart(2, '0');
-    const initiative = Number(initiativeString);
-    const combatant = actor.getActiveTokens()[0]?.combatant;
-    if (combatant && game.combat.combatants.has(combatant.id)) {
-        const chatMessage = game.messages.contents[game.messages.contents.length - 1];
-
-        item.updateInitiative = false;
-        await combatant.setFlag(moduleID, 'chatMessageID', chatMessage.id);
-        return combatant.update({ initiative });
-    }
-});
-
 Hooks.on('targetToken', async (user, targetedToken, isTargeted) => {
     if (!user.isGM) return;
 
@@ -311,6 +254,7 @@ Hooks.on('dnd5e.rollInitiative', (actor, combatants) => {
 
 
 async function onRoundStart(combat) {
+    decisions.clear();
     ui.combat.render();
 
     if (game.user === game.users.find(u => u.isGM && u.active)) {
@@ -386,28 +330,156 @@ async function drawTargets(wrapped) {
     this.renderFlags.set({ refreshEffects: true });
 }
 
-async function useItem(wrapped, ...args) {
-    const item = this;
-    const { actor } = item;
-    if (!actor?.inCombat) return wrapped(...args);
-    if (item.hasAttack) return wrapped(...args);
+/* ------------------------------------------------------------------ */
+/*  Declaring an action for initiative                                 */
+/* ------------------------------------------------------------------ */
+/*
+ * While in combat, an Action or Bonus Action (item, feature, spell, skill, tool, ability check or
+ * saving throw) first asks "Update Initiative?". If the player says Yes, a d20 is tied to the action
+ * and the result sets their place in initiative:
+ *   - The d20 uses the action's ability score. With no ability score it is a flat d20.
+ *   - The whole number is the group: 3 = support / non-damaging, 2 = ranged or spell damage, 1 = melee.
+ *   - The decimals are the d20 total (then the Dex score if dnd5e's Dex tiebreaker is on).
+ * Reactions (and anything that is not an Action or Bonus Action) never prompt.
+ */
 
-    if (item.hasDamage || item.type === 'spell' || item.hasSave) {
-        const dialogConfirm = await updateInitiativeConfirmationDialog();
-        if (dialogConfirm === 'cancel') return;
+// Activity decisions made when an activity was used, waiting for its attack roll: activity uuid -> 'yes' | 'no'
+const decisions = new Map();
+// Set while a wrapped action is running, so one action never prompts twice.
+let declaring = false;
 
-        if (dialogConfirm === 'yes') await item.setFlag(moduleID, 'updateInitiative', game.user.id);
+function getCombatantFor(actor) {
+    if (!actor?.inCombat || !game.combat) return null;
+    const token = actor.token ?? actor.getActiveTokens(false, true)[0];
+    const combatant = token?.combatant;
+    return combatant && game.combat.combatants.has(combatant.id) ? combatant : null;
+}
+
+// Only Action and Bonus Action prompt. Reactions, free/passive/timed uses and the like do not.
+function activationDeclares(activity) {
+    return ['action', 'bonus'].includes(activity.activation?.type);
+}
+
+async function useActivity(wrapped, ...args) {
+    const activity = this;
+    const actor = activity.actor;
+    const combatant = getCombatantFor(actor);
+    if (declaring || !combatant || !activationDeclares(activity)) return wrapped(...args);
+
+    const choice = await updateInitiativeConfirmationDialog();
+    if (choice === 'cancel') return;
+
+    declaring = true;
+    let results;
+    try {
+        results = await wrapped(...args);
+    } finally {
+        declaring = false;
+    }
+    if (!results) return results; // the player backed out of the usage dialog
+
+    if (activity.type === 'attack') {
+        // The attack roll comes later (or straight away); remember the choice for it.
+        decisions.set(activity.uuid, choice);
+    } else if (choice === 'yes') {
+        await rollActivityInitiative(activity, combatant);
+    }
+    return results;
+}
+
+async function rollAttack(wrapped, ...args) {
+    const activity = this;
+    const combatant = getCombatantFor(activity.actor);
+    if (!combatant || !activationDeclares(activity)) return wrapped(...args);
+
+    // Already decided when the attack was used: do not ask a second time.
+    if (!decisions.has(activity.uuid)) {
+        const choice = await updateInitiativeConfirmationDialog();
+        if (choice === 'cancel') return;
+        decisions.set(activity.uuid, choice);
     }
     return wrapped(...args);
 }
 
-async function rollAttack(wrapped, ...args) {
-    const item = fromUuidSync(this.item.uuid);
-    const dialogConfirm = await updateInitiativeConfirmationDialog();
-    if (dialogConfirm === 'cancel') return;
+Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
+    const activity = data.subject;
+    const roll = rolls?.[0];
+    if (!activity || !roll) return;
 
-    if (dialogConfirm === 'yes') await item.setFlag(moduleID, 'updateInitiative', game.user.id);
-    return wrapped(...args);
+    const choice = decisions.get(activity.uuid);
+    decisions.delete(activity.uuid);
+    if (choice !== 'yes') return;
+
+    // Only the user who rolled it sets the initiative.
+    if (roll.parent && roll.parent.author?.id && roll.parent.author.id !== game.user.id) return;
+
+    const combatant = getCombatantFor(activity.actor);
+    if (!combatant) return;
+
+    const isRanged = activity.attack?.type?.value === 'ranged';
+    await setInitiative(combatant, isRanged ? 2 : 1, roll.total, roll.parent?.id);
+});
+
+// Skills, tools, ability checks and saving throws.
+async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = {}) {
+    const actor = this;
+    const combatant = getCombatantFor(actor);
+    const skip = !combatant || declaring
+        || config.isConcentration                                   // concentration checks are not actions
+        || foundry.utils.getProperty(message, 'data.flags.dnd5e.requestResult'); // GM-requested rolls
+    if (skip) return wrapped(config, dialog, message);
+
+    const choice = await updateInitiativeConfirmationDialog();
+    if (choice === 'cancel') return null;
+    if (choice !== 'yes') return wrapped(config, dialog, message);
+
+    declaring = true;
+    let rolls;
+    try {
+        rolls = await wrapped(config, dialog, message);
+    } finally {
+        declaring = false;
+    }
+    const roll = Array.isArray(rolls) ? rolls[0] : rolls;
+    if (roll?.total !== undefined) await setInitiative(combatant, 3, roll.total, roll.parent?.id);
+    return rolls;
+}
+
+// An activity with no attack roll: roll a d20 plus its ability modifier, or a flat d20 with no ability.
+async function rollActivityInitiative(activity, combatant) {
+    const actor = activity.actor;
+    const abilityKey = activity.ability || activity.item?.abilityMod || null;
+    const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
+    const hasMod = Number.isFinite(mod);
+
+    const roll = new Roll(hasMod ? '1d20 + @mod' : '1d20', { mod });
+    await roll.evaluate();
+    const abilityLabel = hasMod ? ` (${CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey})` : ' (flat d20)';
+    const message = await roll.toMessage({
+        speaker: ChatMessage.getSpeaker({ actor }),
+        flavor: `${combatant.name} rolls for Initiative!${abilityLabel}`
+    });
+
+    await setInitiative(combatant, activityGroup(activity), roll.total, message?.id);
+}
+
+// 3 = support / no damage, 2 = ranged or spell damage, 1 = touch / melee damage.
+function activityGroup(activity) {
+    if (activity.type === 'heal') return 3;
+    const dealsDamage = (activity.damage?.parts?.length ?? 0) > 0 || activity.type === 'damage';
+    if (!dealsDamage) return 3;
+    return activity.range?.units === 'touch' ? 1 : 2;
+}
+
+// Initiative is stored as group.total (+ Dex tiebreak), e.g. 2.17 or 1.1514.
+async function setInitiative(combatant, group, total, chatMessageID) {
+    let initiativeString = `${group}.${String(Math.max(0, Math.trunc(total))).padStart(2, '0')}`;
+    const tiebreak = game.settings.get('dnd5e', 'initiativeDexTiebreaker');
+    const dex = combatant.actor?.system.abilities?.dex?.value;
+    if (tiebreak && Number.isFinite(dex)) initiativeString += String(dex).padStart(2, '0');
+
+    if (chatMessageID) await combatant.setFlag(moduleID, 'chatMessageID', chatMessageID);
+    return combatant.update({ initiative: Number(initiativeString) });
 }
 
 async function updateInitiativeConfirmationDialog() {
@@ -423,6 +495,7 @@ async function updateInitiativeConfirmationDialog() {
     });
     return res ?? 'cancel';
 }
+
 function getGroupingKey() {
     return null;
 }

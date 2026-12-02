@@ -10,7 +10,7 @@
     ],
     "version": "1.0.1",
     "compatibility": {
-        "minimum": "13",
+        "minimum": "14",
         "verified": "14"
     },
     "esmodules": [
@@ -26,8 +26,8 @@
                 "id": "dnd5e",
                 "type": "system",
                 "compatibility": {
-                    "minimum": "5.0.0",
-                    "verified": "5.0.0"
+                    "minimum": "6.0.0",
+                    "verified": "6.1.2"
                 }
             }
         ],
