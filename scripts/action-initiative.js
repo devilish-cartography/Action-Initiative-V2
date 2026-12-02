@@ -381,11 +381,11 @@ async function useActivity(wrapped, ...args) {
     const combatant = getCombatantFor(actor);
     if (declaring || !combatant || !activationDeclares(activity)) return wrapped(...args);
 
-    const choice = await updateInitiativeConfirmationDialog();
+    const { choice, mode } = await updateInitiativeConfirmationDialog();
     if (choice === 'cancel') return;
 
     // dnd5e starts the attack roll from inside use(), so the decision must be recorded first.
-    if (activity.type === 'attack') decisions.set(activity.uuid, choice);
+    if (activity.type === 'attack') decisions.set(activity.uuid, { choice, mode });
 
     declaring = true;
     let results;
@@ -399,7 +399,7 @@ async function useActivity(wrapped, ...args) {
         return results;
     }
 
-    if (activity.type !== 'attack' && choice === 'yes') await rollActivityInitiative(activity, combatant);
+    if (activity.type !== 'attack' && choice === 'yes') await rollActivityInitiative(activity, combatant, mode);
     return results;
 }
 
@@ -411,10 +411,11 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
 
     // Already decided when the attack was used: do not ask a second time.
     if (!decisions.has(activity.uuid)) {
-        const choice = await updateInitiativeConfirmationDialog();
-        if (choice === 'cancel') return;
-        decisions.set(activity.uuid, choice);
+        const answer = await updateInitiativeConfirmationDialog();
+        if (answer.choice === 'cancel') return;
+        decisions.set(activity.uuid, answer);
     }
+    applyAdvantageMode(config, decisions.get(activity.uuid).mode);
     dialog.configure = false;
     return wrapped(config, dialog, message);
 }
@@ -424,7 +425,7 @@ Hooks.on('dnd5e.rollAttackV2', async (rolls, data) => {
     const roll = rolls?.[0];
     if (!activity || !roll) return;
 
-    const choice = decisions.get(activity.uuid);
+    const choice = decisions.get(activity.uuid)?.choice;
     decisions.delete(activity.uuid);
     if (!choice) return;
 
@@ -547,8 +548,9 @@ async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = 
         || foundry.utils.getProperty(message, 'data.flags.dnd5e.requestResult'); // GM-requested rolls
     if (skip) return wrapped(config, dialog, message);
 
-    const choice = await updateInitiativeConfirmationDialog();
+    const { choice, mode } = await updateInitiativeConfirmationDialog();
     if (choice === 'cancel') return null;
+    applyAdvantageMode(config, mode);
     if (choice !== 'yes') return wrapped(config, dialog, message);
 
     declaring = true;
@@ -564,15 +566,17 @@ async function rollWithDeclaration(wrapped, config = {}, dialog = {}, message = 
 }
 
 // An activity with no attack roll: roll a d20 plus its ability modifier, or a flat d20 with no ability.
-async function rollActivityInitiative(activity, combatant) {
+async function rollActivityInitiative(activity, combatant, mode = 'normal') {
     const actor = activity.actor;
     const abilityKey = activity.ability || activity.item?.abilityMod || null;
     const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
     const hasMod = Number.isFinite(mod);
 
-    const roll = new Roll(hasMod ? '1d20 + @mod' : '1d20', { mod });
+    const die = mode === 'advantage' ? '2d20kh' : mode === 'disadvantage' ? '2d20kl' : '1d20';
+    const roll = new Roll(hasMod ? `${die} + @mod` : die, { mod });
     await roll.evaluate();
-    const abilityLabel = hasMod ? ` (${CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey})` : ' (flat d20)';
+    const modeLabel = mode === 'advantage' ? ', Advantage' : mode === 'disadvantage' ? ', Disadvantage' : '';
+    const abilityLabel = (hasMod ? ` (${CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey}` : ' (flat d20') + modeLabel + ')';
     const message = await roll.toMessage({
         speaker: ChatMessage.getSpeaker({ actor }),
         flavor: `${combatant.name} rolls for Initiative!${abilityLabel}`
@@ -602,18 +606,41 @@ async function setInitiative(combatant, group, total, chatMessageID) {
     return result;
 }
 
+// Asks Yes / No / Cancel, plus a situational advantage choice for effects the character sheet does not track.
+// Resolves to { choice: 'yes' | 'no' | 'cancel', mode: 'normal' | 'advantage' | 'disadvantage' }.
 async function updateInitiativeConfirmationDialog() {
+    const modeOf = (event, button) => button.form?.elements?.situationalMode?.value ?? 'normal';
     const res = await foundry.applications.api.DialogV2.wait({
         window: { title: 'Update Initiative?' },
-        content: '<p>If you wish to use this action to declare your initiative select "Yes"</p>',
+        content: `
+            <p>If you wish to use this action to declare your initiative select "Yes"</p>
+            <div class="form-group">
+                <label>Situational roll</label>
+                <select name="situationalMode">
+                    <option value="normal" selected>Normal</option>
+                    <option value="advantage">Advantage</option>
+                    <option value="disadvantage">Disadvantage</option>
+                </select>
+            </div>
+            <p class="hint">Use this for anything affecting the roll that isn't set up on the character.
+            It combines with any advantage or disadvantage the character already has.</p>`,
         buttons: [
-            { action: 'yes', label: 'Yes', default: true },
-            { action: 'no', label: 'No' },
-            { action: 'cancel', label: 'Cancel' }
+            { action: 'yes', label: 'Yes', default: true, callback: (e, b) => ({ choice: 'yes', mode: modeOf(e, b) }) },
+            { action: 'no', label: 'No', callback: (e, b) => ({ choice: 'no', mode: modeOf(e, b) }) },
+            { action: 'cancel', label: 'Cancel', callback: () => ({ choice: 'cancel', mode: 'normal' }) }
         ],
         rejectClose: false
     });
-    return res ?? 'cancel';
+    return res ?? { choice: 'cancel', mode: 'normal' };
+}
+
+// Adds a situational advantage / disadvantage to a dnd5e d20 roll configuration.
+function applyAdvantageMode(config, mode) {
+    if (mode !== 'advantage' && mode !== 'disadvantage') return config;
+    config.rolls = config.rolls?.length ? config.rolls : [{ options: {} }];
+    config.rolls[0].options ??= {};
+    config.rolls[0].options[mode] = true;
+    return config;
 }
 
 function getGroupingKey() {
