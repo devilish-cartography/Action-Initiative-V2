@@ -936,13 +936,14 @@ async function setCardFlag(messageId, key, value) {
 }
 
 // Draw the initiative, attack and damage results inside the action's own chat card.
-Hooks.on('renderChatMessageHTML', (message, html) => {
+function drawCard(message, html, source) {
     const f = message.flags?.[moduleID];
     if (!f) return;
     console.log(`${moduleID} | drawing card ${message.id}: flags =`, Object.keys(f).join(', ') || '(none)');
     if (!(f.initiative || f.attack || f.damage || f.pendingAttack)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
+    if (el.querySelector(`.${moduleID}-lines, .${moduleID}-result`)) return; // already drawn in this render
 
     const swapButton = (action, markup) => {
         const button = el.querySelector(`[data-action="${action}"]`);
@@ -1003,9 +1004,14 @@ Hooks.on('renderChatMessageHTML', (message, html) => {
             });
             block.append(button);
         }
-        (el.querySelector('.message-content') ?? el).append(block);
+        const target = el.querySelector('.message-content') ?? el;
+        target.append(block);
+        console.log(`${moduleID} | drew ${lines.length} row(s) on card ${message.id} (${source}) inside <${target.tagName.toLowerCase()} class="${target.className}">`);
     }
-});
+}
+// Draw while the card is built, and again after dnd5e has finished its own changes to it.
+Hooks.on('renderChatMessageHTML', (message, html) => drawCard(message, html, 'core'));
+Hooks.on('dnd5e.renderChatMessage', (message, html) => drawCard(message, html, 'dnd5e'));
 
 /* ------------------------------------------------------------------ */
 /*  Bring everyone's chat to a message                                 */
