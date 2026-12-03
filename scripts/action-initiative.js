@@ -1200,8 +1200,9 @@ async function drawPlans() {
         if (doc.hidden && !game.user.isGM) continue;
         // Players only see the planned moves of friendly creatures (and their own). Hostile and neutral plans stay secret.
         if (!game.user.isGM && !doc.isOwner && doc.disposition !== CONST.TOKEN_DISPOSITIONS.FRIENDLY) continue;
-        // The GM does not see what players plan, so the GM cannot plan against it. (GM-run creatures stay visible to the GM.)
-        if (game.user.isGM && doc.actor?.hasPlayerOwner) continue;
+        // The GM does not see anything a player planned (their own character or a friendly NPC they control),
+        // so the GM cannot plan against it. Moves the GM planned stay visible to the GM.
+        if (game.user.isGM && game.users.get(plan.userId) && !game.users.get(plan.userId).isGM) continue;
 
         const w = doc.width * size, h = doc.height * size;
         const centre = p => ({ x: p.x + w / 2, y: p.y + h / 2 });
