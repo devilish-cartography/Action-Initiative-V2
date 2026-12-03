@@ -571,6 +571,7 @@ async function useActivity(wrapped, ...args) {
         return results;
     }
 
+    console.log(`${moduleID} | use finished for ${activity.item?.name}: card id =`, results.message?.id ?? '(none)');
     if (choice === 'yes') await declareActivity(activity, combatant, results.message?.id);
     return results;
 }
@@ -589,6 +590,7 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const cardId = message?.data?.system?.origin
         ?? config.event?.target?.closest?.('[data-message-id]')?.dataset?.messageId ?? null;
 
+    console.log(`${moduleID} | rollAttack card id for ${activity.item?.name}:`, cardId ?? '(none found)');
     let choice = decisions.get(activity.uuid);
     decisions.delete(activity.uuid);
     if (!choice) { // attack button clicked directly: ask now
@@ -924,6 +926,7 @@ async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
 // Writes a flag on a chat card. Players may not own the card, so fall back to the GM.
 async function setCardFlag(messageId, key, value) {
     const msg = game.messages.get(messageId);
+    console.log(`${moduleID} | setCardFlag ${key} on ${messageId}:`, msg ? 'card found' : 'CARD NOT FOUND');
     if (!msg) return;
     try {
         await msg.setFlag(moduleID, key, value);
@@ -935,9 +938,11 @@ async function setCardFlag(messageId, key, value) {
 // Draw the initiative, attack and damage results inside the action's own chat card.
 Hooks.on('renderChatMessageHTML', (message, html) => {
     const f = message.flags?.[moduleID];
-    if (!f || !(f.initiative || f.attack || f.damage || f.pendingAttack)) return;
+    if (!f) return;
+    console.log(`${moduleID} | drawing card ${message.id}: flags =`, Object.keys(f).join(', ') || '(none)');
+    if (!(f.initiative || f.attack || f.damage || f.pendingAttack)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
-    if (!el) return;
+    if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
 
     const swapButton = (action, markup) => {
         const button = el.querySelector(`[data-action="${action}"]`);
