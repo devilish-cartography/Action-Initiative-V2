@@ -957,9 +957,17 @@ function drawCard(message, html, source) {
     };
 
     const lines = [];
+    // The initiative total would give away the attack roll, so players see "???" until the creature's turn.
+    const initiativeSecret = (!!f.pendingAttack && !f.attack) || !!f.hiddenFor;
     if (f.initiative) {
         const i = f.initiative;
-        lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong></div>`);
+        if (!initiativeSecret) {
+            lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong></div>`);
+        } else if (game.user.isGM) {
+            lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong> <em>(hidden from players until the turn)</em></div>`);
+        } else {
+            lines.push('<div><strong>Initiative</strong>: <strong>???</strong> <em>(revealed on the creature\'s turn)</em></div>');
+        }
     }
     // Attack row: the result, or "???" while the attack waits for the creature's turn.
     const waiting = !!f.pendingAttack && !f.attack;
