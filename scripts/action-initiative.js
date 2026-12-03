@@ -20,6 +20,18 @@ Hooks.once('init', () => {
     for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
         libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'MIXED');
     }
+    // While declaring, owners may drag their tokens (the drop spot becomes a planned waypoint, see "Pre-planned movement").
+    try {
+        libWrapper.register(moduleID, 'foundry.canvas.placeables.Token.prototype._canDrag', function (wrapped, ...args) {
+            const allowed = wrapped(...args);
+            if (allowed) return allowed;
+            const planning = this.document?.isOwner && planningActive(this.document);
+            if (planning) console.log(`${moduleID} | allowing ${this.name} to be dragged for planning`);
+            return planning ? true : allowed;
+        }, 'WRAPPER');
+    } catch (err) {
+        console.warn(`${moduleID} | could not register the drag exception for planning`, err);
+    }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
     libWrapper.register(moduleID, 'foundry.applications.sidebar.tabs.CombatTracker.prototype._getEntryContextOptions', newCombatantEntryOptions, 'WRAPPER');
@@ -142,12 +154,11 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
         const acted = hasActed(combatant);
         const initativeRevealed = combatant.isOwner || acted || combatant.getFlag(moduleID, 'initiativeRevealed');
 
-        // Players don't learn which creatures the NPCs are until it's their turn.
-        if (!game.user.isGM && !combatant.hasPlayerOwner && !acted && !combatant.isOwner) {
+        // The picture is always shown. Players don't learn an NPC's name until its first turn in this combat
+        // (a creature that joins late stays a mystery until it has had a turn).
+        if (!game.user.isGM && !combatant.hasPlayerOwner && !combatant.isOwner && !combatant.getFlag(moduleID, 'introduced')) {
             const nameEl = combatantLi.querySelector('.token-name strong, .token-name .name, .token-name');
             if (nameEl) nameEl.innerText = 'Unknown creature';
-            const imgEl = combatantLi.querySelector('img.token-image');
-            if (imgEl) imgEl.src = 'icons/svg/mystery-man.svg';
         }
 
         const initiativeGroup = (initiative === null || !initativeRevealed) ? 'none' : initiative >= 3 ? 'called' : initiative > 2 ? 'ranged' : 'melee';
@@ -167,8 +178,9 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
             const initString = String(initiative);
             const newText = initString.includes('.') ? initString.split('.')[1].padEnd(2, '0') : initString;
 
-            if (initativeRevealed || game.user.isGM) initiativeDiv.innerText = newText;
-            else initiativeDiv.innerText = '?';
+            // Initiative totals are a mystery to everybody, GM included.
+            initiativeDiv.innerText = '?';
+            initiativeDiv.title = 'Initiative is hidden';
 
 
             initiativeDiv.addEventListener('click', ev => {
@@ -442,6 +454,8 @@ Hooks.on('preCreateChatMessage', message => {
 
 // When a creature's turn starts, its hidden messages are shown to everyone and the chat jumps to them.
 async function revealMessagesFor(combatant) {
+    // First turn in this combat: players may now learn the creature's name.
+    if (!combatant.getFlag(moduleID, 'introduced')) await combatant.setFlag(moduleID, 'introduced', true);
     const hidden = game.messages.filter(m => m.getFlag(moduleID, 'hiddenFor') === combatant.id);
     for (const m of hidden) {
         await m.update({ whisper: [], [`flags.${moduleID}.-=hiddenFor`]: null });
@@ -607,6 +621,7 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
         if (cardId) {
             await setCardFlag(cardId, 'pendingAttack', {
                 creature: combatant.name,
+                activityUuid: activity.uuid,
                 hasDamage: (activity.damage?.parts?.length ?? 0) > 0 || !!activity.item?.system?.properties?.has?.('amm')
             });
         }
@@ -993,22 +1008,38 @@ function drawCard(message, html, source) {
     }
     if (damageMarkup && !swapButton('rollDamage', damageMarkup)) lines.push(`<div>${damageMarkup}</div>`);
 
-    const needsDamageButton = !!f.attack && !f.damage && !!f.pendingAttack?.hasDamage && message.isOwner
-        && !el.querySelector('[data-action="rollDamage"]');
+    // Once the attack is rolled, this module supplies the Damage button itself (dnd5e's own one can't be
+    // relied on here), so it always works for the GM and for whoever owns the card.
+    const needsDamageButton = !!f.attack && !f.damage && !!f.pendingAttack?.hasDamage && message.isOwner;
+    if (needsDamageButton) el.querySelectorAll('[data-action="rollDamage"]').forEach(b => b.remove());
 
     if (lines.length || needsDamageButton) {
         const block = document.createElement('div');
         block.className = `${moduleID}-lines`;
         block.style.cssText = 'padding:4px 6px;';
         block.innerHTML = lines.join('');
-        if (needsDamageButton) { // dnd5e's own Damage button isn't on this card, so supply one
+        if (needsDamageButton) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = `${moduleID}-damage`;
+            button.style.cssText = 'pointer-events:auto;cursor:pointer;margin-top:4px;';
             button.innerHTML = '<i class="fa-solid fa-burst"></i> Damage';
-            button.addEventListener('click', event => {
+            button.addEventListener('click', async event => {
                 event.preventDefault();
-                message.getAssociatedActivity?.()?.rollDamage({ event }, {});
+                event.stopPropagation();
+                console.log(`${moduleID} | Damage button clicked on card ${message.id}`);
+                try {
+                    const activity = message.getAssociatedActivity?.()
+                        ?? (f.pendingAttack.activityUuid ? await fromUuid(f.pendingAttack.activityUuid) : null);
+                    if (!activity) return ui.notifications.warn('Action Initiative V2: could not find the action this card belongs to.');
+                    button.disabled = true;
+                    const rolls = await activity.rollDamage({ event }, {});
+                    if (!rolls) button.disabled = false; // the dialog was closed without rolling
+                } catch (err) {
+                    button.disabled = false;
+                    console.error(`${moduleID} | damage roll failed`, err);
+                    ui.notifications.error('Action Initiative V2: the damage roll failed. See the console (F12).');
+                }
             });
             block.append(button);
         }
@@ -1162,6 +1193,8 @@ async function drawPlans() {
         const plan = doc.getFlag(moduleID, 'plan');
         if (!plan?.points?.length) continue;
         if (doc.hidden && !game.user.isGM) continue;
+        // Players only see the planned moves of friendly creatures (and their own). Hostile and neutral plans stay secret.
+        if (!game.user.isGM && !doc.isOwner && doc.disposition !== CONST.TOKEN_DISPOSITIONS.FRIENDLY) continue;
 
         const w = doc.width * size, h = doc.height * size;
         const centre = p => ({ x: p.x + w / 2, y: p.y + h / 2 });
