@@ -20,18 +20,6 @@ Hooks.once('init', () => {
     for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
         libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'MIXED');
     }
-    // While declaring, owners may drag their tokens (the drop spot becomes a planned waypoint, see "Pre-planned movement").
-    try {
-        libWrapper.register(moduleID, 'foundry.canvas.placeables.Token.prototype._canDrag', function (wrapped, ...args) {
-            const allowed = wrapped(...args);
-            if (allowed) return allowed;
-            const planning = this.document?.isOwner && planningActive(this.document);
-            if (planning) console.log(`${moduleID} | allowing ${this.name} to be dragged for planning`);
-            return planning ? true : allowed;
-        }, 'WRAPPER');
-    } catch (err) {
-        console.warn(`${moduleID} | could not register the drag exception for planning`, err);
-    }
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
     libWrapper.register(moduleID, 'foundry.applications.sidebar.tabs.CombatTracker.prototype._getEntryContextOptions', newCombatantEntryOptions, 'WRAPPER');
@@ -107,6 +95,23 @@ Hooks.once('socketlib.ready', () => {
     socket.register('promoteNext', promoteNext);
     socket.register('setCardFlag', setCardFlag);
     socket.register('promptSave', promptSave);
+});
+
+// While declaring, owners may drag their tokens even when another module (such as Monk's TokenBar, "Combat Turn"
+// movement) only lets the current creature move. The drop spot becomes a planned waypoint (see "Pre-planned movement").
+// Registered at "ready" so this wrapper is the outermost one and has the last word.
+Hooks.once('ready', () => {
+    try {
+        libWrapper.register(moduleID, 'foundry.canvas.placeables.Token.prototype._canDrag', function (wrapped, ...args) {
+            const allowed = wrapped(...args);
+            if (allowed) return allowed;
+            const planning = this.document?.isOwner && planningActive(this.document);
+            if (planning) console.log(`${moduleID} | allowing ${this.name} to be dragged for planning`);
+            return planning ? true : allowed;
+        }, 'WRAPPER');
+    } catch (err) {
+        console.warn(`${moduleID} | could not register the drag exception for planning`, err);
+    }
 });
 
 Hooks.once('ready', () => {
