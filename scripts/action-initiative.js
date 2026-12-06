@@ -6,20 +6,33 @@ let timerInterval;
 let socket;
 
 
+/* Midi QOL: it replaces the attack activity class and runs its own workflow. When it is active the module defers
+ * the whole use of an action to the creature's turn (see "Midi QOL mode" below) instead of splitting out the attack roll. */
+const midiActive = () => !!game.modules.get('midi-qol')?.active;
+
+let rollWrapperTargets = [];
+function registerRollWrappers() {
+    const add = (target, fn, type) => {
+        libWrapper.register(moduleID, target, fn, type);
+        rollWrapperTargets.push(target);
+    };
+    // Every activity type except Cast and Forward (they hand over to another activity, which prompts itself).
+    for (const type of Object.keys(CONFIG.DND5E.activityTypes)) {
+        if (['cast', 'forward'].includes(type)) continue;
+        add(`CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'MIXED');
+    }
+    add('CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'MIXED');
+    add('CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'MIXED');
+    // Skills, tools, ability checks and saving throws.
+    for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
+        add(`CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'MIXED');
+    }
+}
+
 Hooks.once('init', () => {
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype._sortCombatants', newSortCombatants, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Token.objectClass.prototype._drawEffects', drawTargets, 'WRAPPER');
-    // Every activity type except Cast and Forward (they hand over to another activity, which prompts itself).
-    for (const [type, cfg] of Object.entries(CONFIG.DND5E.activityTypes)) {
-        if (['cast', 'forward'].includes(type)) continue;
-        libWrapper.register(moduleID, `CONFIG.DND5E.activityTypes.${type}.documentClass.prototype.use`, useActivity, 'MIXED');
-    }
-    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollAttack', rollAttack, 'MIXED');
-    libWrapper.register(moduleID, 'CONFIG.DND5E.activityTypes.attack.documentClass.prototype.rollDamage', gateDamage, 'MIXED');
-    // Skills, tools, ability checks and saving throws.
-    for (const fn of ['rollSkill', 'rollToolCheck', 'rollAbilityCheck', 'rollSavingThrow']) {
-        libWrapper.register(moduleID, `CONFIG.Actor.documentClass.prototype.${fn}`, makeRollWrapper(fn), 'MIXED');
-    }
+    registerRollWrappers();
     libWrapper.register(moduleID, 'CONFIG.Combatant.documentClass.prototype.getGroupingKey', getGroupingKey, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype.nextTurn', nextTurnWrapper, 'WRAPPER');
     libWrapper.register(moduleID, 'foundry.applications.sidebar.tabs.CombatTracker.prototype._getEntryContextOptions', newCombatantEntryOptions, 'WRAPPER');
@@ -116,8 +129,14 @@ Hooks.once('ready', () => {
 
 Hooks.once('ready', () => {
     if (game.settings.get(moduleID, 'timerStartTime')) startTimer();
-    if (game.user.isGM && game.modules.get('midi-qol')?.active) {
-        ui.notifications.warn('Action Initiative V2: Midi QOL is active. It replaces the attack and damage roll workflow, which can conflict with this module. If attacks misbehave, turn Midi QOL off.', { permanent: true });
+    if (midiActive()) {
+        // Midi swaps in its own activity classes while loading, so hook onto the final ones, outside Midi's.
+        for (const target of rollWrapperTargets) {
+            try { libWrapper.unregister(moduleID, target); } catch { /* not registered */ }
+        }
+        rollWrapperTargets = [];
+        registerRollWrappers();
+        console.log(`${moduleID} | Midi QOL detected: using Midi mode (the whole action is saved until the creature's turn)`);
     }
 });
 
@@ -575,6 +594,9 @@ async function useActivity(wrapped, ...args) {
     console.log(`${moduleID} | use ${activity.item?.name} (${activity.type}): answered "${choice}"`);
     if (choice === 'cancel') return;
 
+    // Midi QOL runs its own workflow (targeting, attack, damage, saves, effects), so the whole action waits.
+    if (choice === 'yes' && midiActive()) return declareForMidi(activity, combatant);
+
     // dnd5e starts the attack roll from inside use(), so the decision must be recorded first.
     if (activity.type === 'attack') decisions.set(activity.uuid, choice);
 
@@ -595,9 +617,47 @@ async function useActivity(wrapped, ...args) {
     return results;
 }
 
+/* ---- Midi QOL mode ---- */
+
+// Yes was chosen while Midi QOL is running: roll initiative, post a card with the results hidden, and keep the
+// whole use of the action for the creature's turn, when Midi plays it in full.
+async function declareForMidi(activity, combatant) {
+    const abilityKey = activity.ability || activity.item?.abilityMod || null;
+    const init = await rollInitiativeD20(activity.actor, abilityKey);
+    const group = activity.type === 'attack'
+        ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
+        : activityGroup(activity);
+
+    const item = activity.item;
+    const content = `<div style="display:flex;gap:8px;align-items:center;">
+        <img src="${item.img}" width="36" height="36" style="border:none;">
+        <div><strong>${item.name}</strong><br><em>${combatant.name} declares this action</em></div></div>`;
+    const card = await ChatMessage.create({
+        content,
+        speaker: ChatMessage.getSpeaker({ actor: activity.actor, token: combatant.token }),
+        flags: {
+            [moduleID]: {
+                initiative: init,
+                pendingAttack: { creature: combatant.name, hasDamage: activity.type === 'attack' || (activity.damage?.parts?.length ?? 0) > 0, activityUuid: activity.uuid }
+            }
+        }
+    });
+
+    await setInitiative(combatant, group, init.total, card?.id);
+    const entry = {
+        type: 'use', userId: game.user.id, activityUuid: activity.uuid, messageId: card?.id ?? null,
+        targets: [...game.user.targets].map(t => t.document.uuid)
+    };
+    Hooks.callAll('actionInitiative.deferAttack', entry, { activity, combatant });
+    await addDeferred(combatant, entry);
+    if (card?.id) focusChat(card.id);
+    return undefined;
+}
+
 // Declared attacks are stored for the creature's turn. Any other attack roll goes out with no roll window.
 async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
+    if (midiActive()) return wrapped(config, dialog, message); // Midi runs the whole attack itself
     const combatant = getCombatantFor(activity.actor);
     const passReason = deferredRun ? 'stored roll'
         : !combatant ? 'not in combat'
@@ -809,6 +869,8 @@ async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
         for (const entry of entries) {
             if (entry.type === 'save') {
                 saves.push(entry); // handled after the loop, so the roll-mode override can't touch other creatures' saves
+            } else if (entry.type === 'use') {
+                await playMidiUse(combatant, entry, extraAnswers);
             } else if (entry.type === 'attack') {
                 const activity = fromUuidSync(entry.activityUuid);
                 if (!activity) continue;
@@ -842,6 +904,29 @@ async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
         advOverride = null;
     }
     for (const entry of saves) await requestSaves(combatant, entry);
+}
+
+// Midi QOL mode, on the creature's turn: aim at the declared targets and let Midi run the whole action.
+async function playMidiUse(combatant, entry, extraAnswers) {
+    const activity = fromUuidSync(entry.activityUuid);
+    if (!activity) return;
+    if (entry.messageId) await setCardFlag(entry.messageId, 'played', true);
+
+    const targets = (entry.targets ?? []).map(uuid => fromUuidSync(uuid)?.object).filter(Boolean);
+    // Extension point: a feature (such as Change Target) may swap the targets itself, and then adds a note.
+    const ctx = { combatant, entry, activity, extraAnswers, rollConfig: {}, notes: [] };
+    Hooks.callAll('actionInitiative.preDeferredAttack', ctx);
+    if (!ctx.notes.length && targets.length) {
+        targets.forEach((t, i) => t.setTarget(true, { releaseOthers: i === 0, groupSelection: true }));
+    }
+    try {
+        const api = globalThis.MidiQOL;
+        if (typeof api?.completeActivityUse === 'function') await api.completeActivityUse(activity, {}, {}, {});
+        else await activity.use({}, {}, {});
+    } catch (err) {
+        console.error(`${moduleID} | Midi QOL could not play ${activity.item?.name}`, err);
+        ui.notifications.error(`Action Initiative V2: ${activity.item?.name} could not be played through Midi QOL. See the console (F12).`);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -919,6 +1004,7 @@ Hooks.on('dnd5e.postRollConfiguration', rolls => {
 // Otherwise the damage dialog asks Critical or Normal, and the result replaces the button in the card.
 async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
+    if (midiActive()) return wrapped(config, dialog, message); // Midi runs damage itself
     const combatant = getCombatantFor(activity.actor);
     const waiting = combatant && isDeclaring(game.combat)
         && getDeferred(combatant).some(e => e.type === 'attack' && e.activityUuid === activity.uuid);
@@ -960,7 +1046,7 @@ function drawCard(message, html, source) {
     const f = message.flags?.[moduleID];
     if (!f) return;
     console.log(`${moduleID} | drawing card ${message.id}: flags =`, Object.keys(f).join(', ') || '(none)');
-    if (!(f.initiative || f.attack || f.damage || f.pendingAttack)) return;
+    if (!(f.initiative || f.attack || f.damage || f.pendingAttack || f.played)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
     if (el.querySelector(`.${moduleID}-lines, .${moduleID}-result`)) return; // already drawn in this render
@@ -978,7 +1064,7 @@ function drawCard(message, html, source) {
 
     const lines = [];
     // The initiative total would give away the attack roll, so players see "???" until the creature's turn.
-    const initiativeSecret = (!!f.pendingAttack && !f.attack) || !!f.hiddenFor;
+    const initiativeSecret = (!!f.pendingAttack && !f.attack && !f.played) || !!f.hiddenFor;
     if (f.initiative) {
         const i = f.initiative;
         if (!initiativeSecret) {
@@ -990,9 +1076,11 @@ function drawCard(message, html, source) {
         }
     }
     // Attack row: the result, or "???" while the attack waits for the creature's turn.
-    const waiting = !!f.pendingAttack && !f.attack;
+    const waiting = !!f.pendingAttack && !f.attack && !f.played;
     let attackMarkup = null;
-    if (f.attack) {
+    if (f.played) { // Midi QOL mode: the action itself was played, in full, on the creature's turn
+        attackMarkup = '<em>Played on the creature\'s turn. See the action\'s own card for the attack and damage.</em>';
+    } else if (f.attack) {
         const a = f.attack;
         const mode = a.mode === 'advantage' ? ' (Advantage)' : a.mode === 'disadvantage' ? ' (Disadvantage)' : '';
         const note = a.crit ? ' Critical!' : a.fumble ? ' Fumble!' : '';
