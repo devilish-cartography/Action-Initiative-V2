@@ -85,11 +85,21 @@ function tokensFor(entry) {
 
 const armorClass = token => token.actor?.system?.attributes?.ac?.value;
 
-function attackResult(roll, token) {
+// Cover between the attacker and a target: { bonus (extra AC), label, total (can't be hit) }.
+function coverFor(attackerToken, token) {
+    const measure = api.cover;
+    if (!measure?.enabled() || !attackerToken) return { bonus: 0, label: '', total: false };
+    const cover = measure.measure(attackerToken, token);
+    if (cover.level === 3) return { bonus: 0, label: cover.label, total: true };
+    return { bonus: measure.extraBonus(token, cover) || 0, label: cover.label, total: false };
+}
+
+function attackResult(roll, token, cover = { bonus: 0, total: false }) {
     const ac = armorClass(token);
+    if (cover.total) return 'miss'; // total cover: the creature can't be hit
     if (roll.isCritical) return 'crit';
     if (roll.isFumble) return 'fumble';
-    return Number.isFinite(ac) && roll.total >= ac ? 'hit' : 'miss';
+    return Number.isFinite(ac) && roll.total >= ac + cover.bonus ? 'hit' : 'miss';
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,11 +291,15 @@ api.afterAttack.push(async ctx => {
     if (!tokens.length) return; // nobody to resolve against: the card keeps its manual Damage button
 
     // Reactions first, so something like Shield can still change a hit into a miss.
-    const targetText = tokens.map(t => `${t.name} (AC ${armorClass(t) ?? '?'})`).join(', ');
+    const attackerToken = combatant.token?.object ?? null;
+    const covers = new Map(tokens.map(t => [t, coverFor(attackerToken, t)]));
+    const acText = t => `AC ${(armorClass(t) ?? 0) + covers.get(t).bonus}${covers.get(t).label ? `, ${covers.get(t).label}` : ''}`;
+    const targetText = tokens.map(t => `${t.name} (${acText(t)})`).join(', ');
     await reactionWindow(`<strong>${combatant.name}</strong> attacks ${targetText} and rolled <strong>${roll.total}</strong>.`, combatant.id);
 
     const rows = tokens.map(t => ({
-        uuid: t.document.uuid, name: t.name, ac: armorClass(t) ?? null, result: attackResult(roll, t),
+        uuid: t.document.uuid, name: t.name, ac: armorClass(t) == null ? null : armorClass(t) + covers.get(t).bonus,
+        cover: covers.get(t).label || null, result: attackResult(roll, t, covers.get(t)),
         damage: null, applied: null, effects: []
     }));
     const hit = rows.filter(r => r.result === 'hit' || r.result === 'crit');
@@ -417,7 +431,7 @@ function drawResolution(message, html) {
         line.style.cssText = 'margin:2px 0;';
         const detail = r.kind === 'save'
             ? `save ${row.save?.total ?? '?'} vs DC ${row.save?.dc ?? '?'}`
-            : `AC ${row.ac ?? '?'}`;
+            : `AC ${row.ac ?? '?'}${row.cover ? `, ${row.cover}` : ''}`;
         let text = `<strong>${row.name}</strong> (${detail}): ${LABELS[row.result] ?? row.result}`;
         if (row.damage) {
             if (row.applied) text += `, took <strong>${row.applied.amount}</strong> damage`;

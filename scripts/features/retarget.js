@@ -82,19 +82,22 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
     const originalUuids = new Set(attack.originalTargets ?? []);
     const originals = [...originalUuids].map(uuid => fromUuidSync(uuid)?.object).filter(t => t && !isDefeated(t));
     const reach = reachOf(activity);
+    const coverOf = t => globalThis.ActionInitiativeAPI?.cover?.measure(attacker, t) ?? { level: 0, label: '' };
     const candidates = canvas.tokens.placeables.filter(t =>
         t.document.id !== attacker.document.id
         && t.actor
         && !t.document.hidden
         && !isDefeated(t)
         && !originalUuids.has(t.document.uuid)
-        && withinReach(attacker, t, reach));
+        && withinReach(attacker, t, reach)
+        && coverOf(t).level < 3); // total cover: can't be targeted
     if (!candidates.length) return;
 
-    const originalLabel = originals.length ? originals.map(t => t.name).join(', ') : 'none available';
+    const withCover = t => { const c = coverOf(t); return c.label ? `${t.name}, ${c.label}` : t.name; };
+    const originalLabel = originals.length ? originals.map(withCover).join('; ') : 'none available';
     const options = [`<option value="original" ${originals.length ? 'selected' : ''}>Original target (${originalLabel})</option>`]
         .concat(candidates.map((t, i) =>
-            `<option value="${t.document.uuid}" ${!originals.length && i === 0 ? 'selected' : ''}>${t.name} (${PENALTY} to the attack)</option>`));
+            `<option value="${t.document.uuid}" ${!originals.length && i === 0 ? 'selected' : ''}>${t.name} (${PENALTY} to the attack${coverOf(t).label ? `, ${coverOf(t).label}` : ''})</option>`));
 
     extras.push({
         key: 'retarget',
