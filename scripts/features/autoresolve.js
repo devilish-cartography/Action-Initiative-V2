@@ -2,7 +2,7 @@
  * Feature: Auto-resolve (replaces what Midi QOL did for this module)
  *
  * On a creature's turn, after its stored attack is rolled, this feature:
- *   1. opens a reaction window (default 10 seconds) for every player-owned creature in the combat;
+ *   1. opens a reaction window (default 6 seconds, like a round of combat) for every player-owned creature in the combat;
  *   2. compares the attack roll to each target's Armor Class (hit, critical, miss, fumble);
  *   3. rolls the damage and applies it to the creatures that were hit, with resistances, immunities and
  *      vulnerabilities counted, and applies the action's effects (poisoned, frightened, ...);
@@ -38,7 +38,7 @@ Hooks.once('init', () => {
         scope: 'world',
         config: true,
         type: Number,
-        default: 10
+        default: 6
     });
 });
 
