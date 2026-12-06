@@ -110,9 +110,27 @@ api.socketFns.arApplyDamage = async (tokenUuid, damages, multiplier) => {
     const actor = fromUuidSync(tokenUuid)?.actor;
     if (!actor) return null;
     const before = hpSnapshot(actor);
-    await actor.applyDamage(damages.map(d => ({ ...d, properties: new Set(d.properties ?? []) })), { multiplier });
+    const parts = () => damages.map(d => ({ ...d, properties: new Set(d.properties ?? []) }));
+
+    // Did the target's traits change the damage? Immune to every part = "immune"; resistant to (or immune to some
+    // of) the parts = "resist". The card colours the attack from this.
+    let mitigation = null;
+    try {
+        const calc = actor.calculateDamage(parts(), { multiplier });
+        if (calc) {
+            const dealt = [...calc].filter(d => (d.value ?? 0) > 0 || d.active?.immunity || d.active?.resistance);
+            const immune = dealt.filter(d => d.active?.immunity).length;
+            const resist = dealt.filter(d => d.active?.resistance).length;
+            if (dealt.length && immune === dealt.length) mitigation = 'immune';
+            else if (immune || resist) mitigation = 'resist';
+        }
+    } catch (err) {
+        console.warn(`${MODULE_ID} ${LOG} could not check resistances`, err);
+    }
+
+    await actor.applyDamage(parts(), { multiplier });
     const after = hpSnapshot(actor);
-    return { before, after, amount: (before.value + before.temp) - (after.value + after.temp) };
+    return { before, after, amount: (before.value + before.temp) - (after.value + after.temp), mitigation };
 };
 
 api.socketFns.arRestore = async (tokenUuid, before) => {
@@ -384,6 +402,7 @@ async function resolveDamage(activity, rows, cardId, { crit = false, multiplierO
             const multiplier = wants(row);
             row.damage = { parts: damages, multiplier, rolled: total };
             row.applied = await callGM('arApplyDamage', row.uuid, damages, multiplier);
+            row.mitigation = row.applied?.mitigation ?? null; // kept after Undo, so the card colour stays
         }
     };
     await apply(normalRows, normalRolls);
@@ -437,6 +456,8 @@ function drawResolution(message, html) {
             if (row.applied) text += `, took <strong>${row.applied.amount}</strong> damage`;
             else text += `, <em>${row.damage.rolled} damage rolled, not applied</em>`;
         }
+        if (row.mitigation === 'immune') text += ', <em>immune</em>';
+        else if (row.mitigation === 'resist') text += ', <em>resisted</em>';
         if (row.effects?.length) text += `, <em>${row.effects.join(', ')}</em>`;
         line.innerHTML = text;
 
