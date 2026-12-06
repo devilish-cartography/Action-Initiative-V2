@@ -217,7 +217,7 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
                 const chatMessageID = combatant.getFlag(moduleID, 'chatMessageID');
                 const chatMessageEl = ui.chat.element.querySelector(`li[data-message-id="${chatMessageID}"]`);
                 if (chatMessageEl) {
-                    ui.sidebar.activateTab('chat');
+                    openChatTab();
                     chatMessageEl.scrollIntoView();
                 }
             });
@@ -447,11 +447,15 @@ async function activateRound(combat) {
 
 // Ending a turn first pulls the next creature up the list, then Foundry moves on to it.
 async function nextTurnWrapper(wrapped, ...args) {
+    const t0 = performance.now();
     if (phaseOf(this) === 'active') {
         if (game.user.isGM) await promoteNext(this.id);
         else if (socket) await socket.executeAsGM('promoteNext', this.id);
     }
-    return wrapped(...args);
+    const t1 = performance.now();
+    const result = await wrapped(...args);
+    console.log(`${moduleID} | next turn timing: moving the next creature up ${Math.round(t1 - t0)} ms, then Foundry's turn change ${Math.round(performance.now() - t1)} ms`);
+    return result;
 }
 
 /* Chat: while declaring, a creature's rolls and cards are whispered to the GM (and the roller). */
@@ -479,11 +483,15 @@ Hooks.on('preCreateChatMessage', message => {
 // When a creature's turn starts, its hidden messages are shown to everyone and the chat jumps to them.
 async function revealMessagesFor(combatant) {
     // First turn in this combat: players may now learn the creature's name.
-    if (!combatant.getFlag(moduleID, 'introduced')) await combatant.setFlag(moduleID, 'introduced', true);
+    const t0 = performance.now();
+    const jobs = [];
+    if (!combatant.getFlag(moduleID, 'introduced')) jobs.push(combatant.setFlag(moduleID, 'introduced', true));
     const hidden = game.messages.filter(m => m.getFlag(moduleID, 'hiddenFor') === combatant.id);
-    for (const m of hidden) {
-        await m.update({ whisper: [], [`flags.${moduleID}.-=hiddenFor`]: null });
+    if (hidden.length) { // one batch update instead of one per message
+        jobs.push(ChatMessage.updateDocuments(hidden.map(m => ({ _id: m.id, whisper: [], [`flags.${moduleID}.-=hiddenFor`]: null }))));
     }
+    await Promise.all(jobs);
+    console.log(`${moduleID} | revealing ${combatant.name}'s messages took ${Math.round(performance.now() - t0)} ms`);
     if (hidden.length) focusChat(hidden[hidden.length - 1].id);
 }
 
@@ -913,6 +921,15 @@ async function playMidiUse(combatant, entry, extraAnswers) {
     if (entry.messageId) await setCardFlag(entry.messageId, 'played', true);
 
     const targets = (entry.targets ?? []).map(uuid => fromUuidSync(uuid)?.object).filter(Boolean);
+    // Nothing was targeted when the action was declared: let the player pick a target now, before Midi asks.
+    if (!targets.length && activity.type === 'attack') {
+        await foundry.applications.api.DialogV2.wait({
+            window: { title: `${activity.item.name}: choose a target` },
+            content: '<p>No target was chosen when this action was declared. Click the creature you want to attack (it gets a target marker), then press Continue.</p>',
+            buttons: [{ action: 'go', label: 'Continue', default: true }],
+            rejectClose: false
+        });
+    }
     // Extension point: a feature (such as Change Target) may swap the targets itself, and then adds a note.
     const ctx = { combatant, entry, activity, extraAnswers, rollConfig: {}, notes: [] };
     Hooks.callAll('actionInitiative.preDeferredAttack', ctx);
@@ -1149,6 +1166,12 @@ Hooks.on('dnd5e.renderChatMessage', (message, html) => drawCard(message, html, '
 /*  Bring everyone's chat to a message                                 */
 /* ------------------------------------------------------------------ */
 
+// Switch the sidebar to the chat tab (activateTab was replaced by changeTab in Foundry 13).
+function openChatTab() {
+    if (typeof ui.sidebar?.changeTab === 'function') ui.sidebar.changeTab('chat', 'primary');
+    else ui.sidebar?.activateTab?.('chat');
+}
+
 function showMessage(id, tries = 0) {
     if (!id) return;
     const el = ui.chat?.element?.querySelector(`li[data-message-id="${id}"]`);
@@ -1156,7 +1179,7 @@ function showMessage(id, tries = 0) {
         if (tries < 10) setTimeout(() => showMessage(id, tries + 1), 200);
         return;
     }
-    ui.sidebar?.activateTab?.('chat');
+    openChatTab();
     el.scrollIntoView({ block: 'center' });
 }
 
