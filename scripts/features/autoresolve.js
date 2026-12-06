@@ -451,8 +451,8 @@ function drawResolution(message, html) {
         line.style.cssText = 'margin:2px 0;';
         const detail = r.kind === 'save'
             ? `save ${row.save?.total ?? '?'} vs DC ${row.save?.dc ?? '?'}`
-            : `AC ${row.ac ?? '?'}${row.cover ? `, ${row.cover}` : ''}`;
-        let text = `<strong>${row.name}</strong> (${detail}): ${LABELS[row.result] ?? row.result}`;
+            : (row.cover ? row.cover.replace(/,?\s*\+\d+ AC/, '') : ''); // the target's AC is never shown on the card
+        let text = `<strong>${row.name}</strong>${detail ? ` (${detail})` : ''}: ${LABELS[row.result] ?? row.result}`;
         if (row.damage) {
             if (row.applied) text += `, took <strong>${row.applied.amount}</strong> damage`;
             else text += `, <em>${row.damage.rolled} damage rolled, not applied</em>`;

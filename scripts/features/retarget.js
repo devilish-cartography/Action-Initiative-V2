@@ -165,5 +165,6 @@ Hooks.on('actionInitiative.preDeferredAttack', ctx => {
     if (!newTarget) return;
     setTargets([newTarget]);
     ctx.rollConfig.rolls = [{ parts: [PENALTY], options: {} }];
+    ctx.penalty = Number(PENALTY); // used when the roll made at declaration is reused
     ctx.notes.push(`target changed to ${newTarget.name}: ${PENALTY}`);
 });
