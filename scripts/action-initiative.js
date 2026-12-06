@@ -506,10 +506,37 @@ async function revealMessagesFor(combatant) {
     if (hidden.length) { // one batch update instead of one per message
         jobs.push(ChatMessage.updateDocuments(hidden.map(m => ({ _id: m.id, whisper: [], [`flags.${moduleID}.-=hiddenFor`]: null }))));
     }
+    // Bring this creature's cards to the bottom of the chat, as the tracker brings the current turn to the top, so
+    // the chat reads turn by turn. The creature's declared cards get a new time stamp, in order.
+    const ids = [...new Set([...getDeferred(combatant).map(e => e.messageId), combatant.getFlag(moduleID, 'chatMessageID')]
+        .filter(id => id && game.messages.has(id)))];
+    if (ids.length) {
+        const now = Date.now();
+        const hasSort = !!foundry.documents.ChatMessage.schema?.fields?.sort;
+        const top = hasSort ? Math.max(0, ...game.messages.map(m => m.sort ?? 0)) : 0;
+        jobs.push(ChatMessage.updateDocuments(ids.map((id, i) => ({ _id: id, timestamp: now + i, ...(hasSort ? { sort: top + 1 + i } : {}) }))));
+    }
     await Promise.all(jobs);
     console.log(`${moduleID} | revealing ${combatant.name}'s messages took ${Math.round(performance.now() - t0)} ms`);
     if (hidden.length) focusChat(hidden[hidden.length - 1].id);
 }
+
+// Put the chat's cards in time stamp order on this screen when a card has been moved, and stay at the bottom.
+let resortTimer = null;
+Hooks.on('updateChatMessage', (message, changes) => {
+    if (!('timestamp' in changes) && !('sort' in changes)) return;
+    clearTimeout(resortTimer);
+    resortTimer = setTimeout(() => {
+        const log = ui.chat?.element?.querySelector?.('.chat-log, ol.chat-log, [data-application-part="log"] .chat-log');
+        if (!log) return;
+        const key = li => { const m = game.messages.get(li.dataset.messageId); return m ? [m.timestamp, m.sort ?? 0] : [Infinity, 0]; };
+        const items = [...log.querySelectorAll(':scope > li[data-message-id]')];
+        items.sort((a, b) => { const [ta, sa] = key(a), [tb, sb] = key(b); return (ta - tb) || (sa - sb); });
+        items.forEach(li => log.append(li));
+        const scroller = log.closest('.chat-scroll, [data-application-part="log"]') ?? log.parentElement;
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    }, 250);
+});
 
 async function drawTargets(wrapped) {
     await wrapped();
@@ -636,9 +663,75 @@ async function declareActivity(activity, combatant, cardId) {
     }
 }
 
+/* ---- Actions played live during the creature's own turn ---- */
+
+// The combatant, if this actor is the creature whose turn it is right now in the playing phase of a round.
+function liveTurnCombatant(actor) {
+    const combatant = getCombatantFor(actor);
+    const combat = game.combat;
+    if (!combatant || !combat?.started || isDeclaring(combat)) return null;
+    return combat.combatant?.id === combatant.id ? combatant : null;
+}
+
+// An attack made on the creature's own turn (a second attack, a bonus action, ...). It is resolved straight away with
+// the same automation as the declared attack: the result goes into the card, the reaction window opens, damage is
+// applied. No Yes / No question: the creature has already acted in the initiative order.
+async function liveAttack(wrapped, combatant, config, dialog, message) {
+    const activity = this;
+    const cardId = message?.data?.system?.origin ?? config.event?.target?.closest?.('[data-message-id]')?.dataset?.messageId ?? null;
+    if (!cardId || !game.messages.has(cardId)) return wrapped(config, dialog, message);
+
+    message.create = false; // the result goes into the action's own card
+    const rolls = await wrapped(config, dialog, message);
+    const roll = rolls?.[0];
+    if (!roll) return rolls;
+    console.log(`${moduleID} | live attack by ${combatant.name} (${activity.item?.name}): ${roll.total}`);
+
+    const targets = [...game.user.targets].map(t => t.document.uuid);
+    const hasDamage = (activity.damage?.parts?.length ?? 0) > 0 || !!activity.item?.system?.properties?.has?.('amm');
+    await setCardFlag(cardId, 'pendingAttack', { creature: combatant.name, activityUuid: activity.uuid, hasDamage });
+    await setCardFlag(cardId, 'attack', {
+        total: roll.total,
+        formula: roll.formula,
+        mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
+        crit: !!roll.isCritical,
+        fumble: !!roll.isFumble,
+        note: ''
+    });
+    // Resolve after dnd5e has finished its own roll flow, so nothing is held up.
+    const entry = { type: 'attack', activityUuid: activity.uuid, messageId: cardId, originalTargets: targets, targets };
+    setTimeout(async () => {
+        for (const fn of api.afterAttack) {
+            try { await fn({ combatant, entry, activity, roll, cardId, notes: [] }); }
+            catch (err) { console.error(`${moduleID} | a feature failed after the attack`, err); }
+        }
+    }, 0);
+    return rolls;
+}
+
+// A save-forcing action used on the creature's own turn: the targets roll straight away.
+async function liveSave(combatant, activity, messageId) {
+    const entry = { type: 'save', activityUuid: activity.uuid, messageId: messageId ?? null, targets: [...game.user.targets].map(t => t.document.uuid) };
+    try {
+        let handled = false;
+        if (api.handleSave) handled = await api.handleSave(combatant, entry);
+        if (!handled) await requestSaves(combatant, entry);
+    } catch (err) {
+        console.error(`${moduleID} | could not resolve the save`, err);
+    }
+}
+
 async function useActivity(wrapped, ...args) {
     const activity = this;
     const combatant = getCombatantFor(activity.actor);
+    if (!declaring && !deferredRun && activity.type === 'save' && !midiActive()) {
+        const live = liveTurnCombatant(activity.actor);
+        if (live) {
+            const results = await wrapped(...args);
+            if (results) liveSave(live, activity, results.message?.id);
+            return results;
+        }
+    }
     if (declaring || !combatant || !isDeclaring(game.combat) || !activationDeclares(activity)) return wrapped(...args);
 
     const choice = await updateInitiativeConfirmationDialog();
@@ -709,6 +802,8 @@ async function declareForMidi(activity, combatant) {
 async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     const activity = this;
     if (midiActive()) return wrapped(config, dialog, message); // Midi runs the whole attack itself
+    const liveCombatant = deferredRun ? null : liveTurnCombatant(activity.actor);
+    if (liveCombatant && api.afterAttack.length) return liveAttack.call(this, wrapped, liveCombatant, config, dialog, message);
     const combatant = getCombatantFor(activity.actor);
     const passReason = deferredRun ? 'stored roll'
         : !combatant ? 'not in combat'
