@@ -213,9 +213,14 @@ Hooks.on('renderCombatTracker', (app, html, appData) => {
             const initString = String(initiative);
             const newText = initString.includes('.') ? initString.split('.')[1].padEnd(2, '0') : initString;
 
-            // Initiative totals are a mystery to everybody, GM included.
-            initiativeDiv.innerText = '?';
-            initiativeDiv.title = 'Initiative is hidden';
+            // The total is a mystery to everybody, GM included, until the creature's turn comes. Then it shows.
+            if (acted) {
+                initiativeDiv.innerText = newText;
+                initiativeDiv.title = 'Initiative';
+            } else {
+                initiativeDiv.innerText = '?';
+                initiativeDiv.title = 'Initiative is hidden until the creature\'s turn';
+            }
 
 
             initiativeDiv.addEventListener('click', ev => {
@@ -1106,17 +1111,30 @@ function drawCard(message, html, source) {
         return true;
     };
 
+    // A roll shown like dnd5e's own roll results: a label, the formula and the total in a box.
+    const rollBox = (label, formula, total, tag = '', note = '', unknown = false) => `
+        <div class="dice-roll ${moduleID}-roll" style="margin:4px 0;">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:var(--font-size-12,12px);">
+                <strong>${label}</strong><span>${tag}</span>
+            </div>
+            <div class="dice-result">
+                <div class="dice-formula" style="text-align:center;font-size:var(--font-size-11,11px);opacity:.8;">${formula ?? ''}</div>
+                <h4 class="dice-total" style="margin:2px auto;padding:4px 0;text-align:center;border:1px solid var(--color-border-light-tertiary,#7a7971);border-radius:4px;background:rgba(0,0,0,.25);font-size:var(--font-size-20,20px);${unknown ? 'opacity:.6;' : ''}">${total}</h4>
+            </div>
+            ${note ? `<div style="text-align:center;font-size:var(--font-size-11,11px);"><em>${note}</em></div>` : ''}
+        </div>`;
+
     const lines = [];
     // The initiative total would give away the attack roll, so players see "???" until the creature's turn.
     const initiativeSecret = (!!f.pendingAttack && !f.attack && !f.played) || !!f.hiddenFor;
     if (f.initiative) {
         const i = f.initiative;
         if (!initiativeSecret) {
-            lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong></div>`);
+            lines.push(rollBox('Initiative', i.formula, i.total, i.label));
         } else if (game.user.isGM) {
-            lines.push(`<div><strong>Initiative</strong> (${i.label}): ${i.formula} = <strong>${i.total}</strong> <em>(hidden from players until the turn)</em></div>`);
+            lines.push(rollBox('Initiative', i.formula, i.total, i.label, 'hidden from players until the turn'));
         } else {
-            lines.push('<div><strong>Initiative</strong>: <strong>???</strong> <em>(revealed on the creature\'s turn)</em></div>');
+            lines.push(rollBox('Initiative', '', '???', '', 'revealed on the creature\'s turn', true));
         }
     }
     // Attack row: the result, or "???" while the attack waits for the creature's turn.
@@ -1126,12 +1144,11 @@ function drawCard(message, html, source) {
         attackMarkup = '<em>Played on the creature\'s turn. See the action\'s own card for the attack and damage.</em>';
     } else if (f.attack) {
         const a = f.attack;
-        const mode = a.mode === 'advantage' ? ' (Advantage)' : a.mode === 'disadvantage' ? ' (Disadvantage)' : '';
-        const note = a.crit ? ' Critical!' : a.fumble ? ' Fumble!' : '';
-        const extra = a.note ? ` <em>(${a.note})</em>` : '';
-        attackMarkup = `<strong>Attack</strong>${mode}: ${a.formula} = <strong>${a.total}</strong>${note}${extra}`;
+        const mode = a.mode === 'advantage' ? 'Advantage' : a.mode === 'disadvantage' ? 'Disadvantage' : '';
+        const crit = a.crit ? 'Critical!' : a.fumble ? 'Fumble!' : '';
+        attackMarkup = rollBox('Attack', a.formula, a.total, mode, [crit, a.note].filter(Boolean).join(' · '));
     } else if (waiting) {
-        attackMarkup = `<strong>Attack</strong>: <strong>???</strong> <em>(rolled on ${f.pendingAttack.creature}'s turn)</em>`;
+        attackMarkup = rollBox('Attack', '', '???', '', `rolled on ${f.pendingAttack.creature}'s turn`, true);
     }
     if (attackMarkup && !swapButton('rollAttack', attackMarkup)) lines.push(`<div>${attackMarkup}</div>`);
 
@@ -1139,9 +1156,9 @@ function drawCard(message, html, source) {
     let damageMarkup = null;
     if (f.damage) {
         const d = f.damage;
-        damageMarkup = `<strong>Damage</strong>${d.crit ? ' (Critical)' : ''}: ${d.formula} = <strong>${d.total}</strong>${d.types.length ? ` ${d.types.join(', ')}` : ''}`;
+        damageMarkup = rollBox(`Damage${d.crit ? ' (Critical)' : ''}`, d.formula, d.total, d.types.join(', '));
     } else if (waiting && f.pendingAttack.hasDamage) {
-        damageMarkup = '<strong>Damage</strong>: <strong>???</strong> <em>(rolled after the attack)</em>';
+        damageMarkup = rollBox('Damage', '', '???', '', 'rolled after the attack', true);
     }
     if (damageMarkup && !swapButton('rollDamage', damageMarkup)) lines.push(`<div>${damageMarkup}</div>`);
 
