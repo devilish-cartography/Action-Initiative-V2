@@ -1150,6 +1150,23 @@ function drawCard(message, html, source) {
     if (!(f.attack || f.damage || f.pendingAttack || f.played)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
+    // The creature's token picture at the top left of the card.
+    const header = el.querySelector('.message-header');
+    if (header && !header.querySelector(`.${moduleID}-portrait`)) {
+        const speaker = message.speaker ?? {};
+        const tokenDoc = (speaker.scene ? game.scenes.get(speaker.scene) : canvas.scene)?.tokens?.get(speaker.token);
+        const src = tokenDoc?.texture?.src ?? game.actors.get(speaker.actor)?.prototypeToken?.texture?.src ?? game.actors.get(speaker.actor)?.img;
+        if (src) {
+            const img = document.createElement('img');
+            img.className = `${moduleID}-portrait`;
+            img.src = src;
+            img.alt = '';
+            img.style.cssText = 'width:36px;height:36px;object-fit:contain;border:none;flex:0 0 36px;margin-right:6px;';
+            header.style.display = 'flex';
+            header.style.alignItems = 'center';
+            header.prepend(img);
+        }
+    }
     if (el.querySelector(`.${moduleID}-lines, .${moduleID}-result`)) return; // already drawn in this render
 
     const swapButton = (action, markup) => {
