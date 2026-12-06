@@ -2,6 +2,14 @@ const moduleID = 'action-initiative';
 
 const lg = x => console.log(x);
 
+// What features (scripts/features/) may use. Features load after this file and read it when they need it.
+const api = globalThis.ActionInitiativeAPI = {
+    moduleID,
+    afterAttack: [],        // async functions run after a stored attack is rolled on its turn: fn({ combatant, entry, activity, roll, cardId, notes })
+    handleSave: null,       // async function(combatant, entry): return true when a feature resolved a forced save itself
+    socketFns: {}           // name -> function, registered with socketlib so features can call other users
+};
+
 let timerInterval;
 let socket;
 
@@ -30,6 +38,7 @@ function registerRollWrappers() {
 }
 
 Hooks.once('init', () => {
+    Object.assign(api, { setCardFlag, focusChat, getCombatantFor, midiActive, promptSave });
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype._sortCombatants', newSortCombatants, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Token.objectClass.prototype._drawEffects', drawTargets, 'WRAPPER');
     registerRollWrappers();
@@ -108,6 +117,8 @@ Hooks.once('socketlib.ready', () => {
     socket.register('promoteNext', promoteNext);
     socket.register('setCardFlag', setCardFlag);
     socket.register('promptSave', promptSave);
+    for (const [name, fn] of Object.entries(api.socketFns)) socket.register(name, fn);
+    api.socket = socket;
 });
 
 // While declaring, owners may drag their tokens even when another module (such as Monk's TokenBar, "Combat Turn"
@@ -900,6 +911,12 @@ async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
                         note: ctx.notes.join('; ')
                     });
                 }
+                if (roll) {
+                    for (const fn of api.afterAttack) {
+                        try { await fn({ combatant, entry, activity, roll, cardId: entry.messageId ?? null, notes: ctx.notes }); }
+                        catch (err) { console.error(`${moduleID} | a feature failed after the attack`, err); }
+                    }
+                }
             } else {
                 const rolls = await combatant.actor?.[entry.fn]?.(entry.config, { configure: false },
                     { data: { flags: { [moduleID]: { initiative: entry.init } } } });
@@ -911,7 +928,14 @@ async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
         deferredRun = false;
         advOverride = null;
     }
-    for (const entry of saves) await requestSaves(combatant, entry);
+    for (const entry of saves) {
+        let handled = false;
+        if (api.handleSave) {
+            try { handled = await api.handleSave(combatant, entry); }
+            catch (err) { console.error(`${moduleID} | a feature failed while resolving a save`, err); }
+        }
+        if (!handled) await requestSaves(combatant, entry);
+    }
 }
 
 // Midi QOL mode, on the creature's turn: aim at the declared targets and let Midi run the whole action.
@@ -991,12 +1015,15 @@ async function promptSave(p) {
         buttons: [{ action: 'roll', label: 'Roll Save', default: true }],
         rejectClose: false
     });
-    if (go !== 'roll') return;
+    if (go !== 'roll') return null;
 
     const activity = fromUuidSync(p.activityUuid);
     const data = { speaker: ChatMessage.getSpeaker({ actor, scene: canvas.scene, token: tokenDoc }) };
     if (activity && p.cardId) data.system = { ...activity.messageSources, origin: p.cardId };
-    await actor.rollSavingThrow({ ability: p.ability, target: p.dc ?? undefined }, {}, { data });
+    const rolls = await actor.rollSavingThrow({ ability: p.ability, target: p.dc ?? undefined }, {}, { data });
+    const roll = Array.isArray(rolls) ? rolls[0] : rolls;
+    if (!roll) return null;
+    return { tokenUuid: p.tokenUuid, total: roll.total, success: Number.isFinite(p.dc) ? roll.total >= p.dc : null };
 }
 
 // The turn prompt's roll mode replaces what the system worked out for the rolls built during runDeferred.
@@ -1120,7 +1147,7 @@ function drawCard(message, html, source) {
 
     // Once the attack is rolled, this module supplies the Damage button itself (dnd5e's own one can't be
     // relied on here), so it always works for the GM and for whoever owns the card.
-    const needsDamageButton = !!f.attack && !f.damage && !!f.pendingAttack?.hasDamage && message.isOwner;
+    const needsDamageButton = !!f.attack && !f.damage && !f.resolution && !!f.pendingAttack?.hasDamage && message.isOwner;
     if (needsDamageButton) el.querySelectorAll('[data-action="rollDamage"]').forEach(b => b.remove());
 
     if (lines.length || needsDamageButton) {

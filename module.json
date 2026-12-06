@@ -15,7 +15,8 @@
     },
     "esmodules": [
         "./scripts/action-initiative.js",
-        "./scripts/features/retarget.js"
+        "./scripts/features/retarget.js",
+        "./scripts/features/autoresolve.js"
     ],
     "styles": [],
     "packs": [
