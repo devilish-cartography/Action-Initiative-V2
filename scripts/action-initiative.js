@@ -1121,13 +1121,13 @@ function drawCard(message, html, source) {
     // A roll shown like dnd5e's own roll results: a label, the formula and the total in a box.
     const TONES = { hit: ['rgba(40,150,60,.45)', '#3fbf5a'], miss: ['rgba(190,40,40,.45)', '#d64545'], resist: ['rgba(215,190,40,.45)', '#e6cc3a'], mixed: ['rgba(200,140,30,.45)', '#d9a032'] };
     const rollBox = (label, formula, total, tag = '', note = '', unknown = false, tone = null) => `
-        <div class="dice-roll ${moduleID}-roll" style="margin:4px 0;">
+        <div class="${moduleID}-roll" style="margin:4px 0;position:relative;">
             <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:var(--font-size-12,12px);">
                 <strong>${label}</strong><span>${tag}</span>
             </div>
-            <div class="dice-result">
-                <div class="dice-formula" style="text-align:center;font-size:var(--font-size-11,11px);opacity:.8;">${formula ?? ''}</div>
-                <h4 class="dice-total" style="margin:2px auto;padding:4px 0;text-align:center;border:1px solid var(--color-border-light-tertiary,#7a7971);border-radius:4px;background:${tone ? TONES[tone][0] : 'rgba(0,0,0,.25)'};${tone ? `border-color:${TONES[tone][1]};` : ''}font-size:var(--font-size-20,20px);${unknown ? 'opacity:.6;' : ''}">${total}</h4>
+            <div style="position:static;">
+                <div class="${moduleID}-formula" style="position:static;text-align:center;font-size:var(--font-size-11,11px);opacity:.8;">${formula ?? ''}</div>
+                <div class="${moduleID}-total" style="position:static;display:block;font-weight:bold;line-height:1.4;margin:2px auto;padding:4px 0;text-align:center;border:1px solid var(--color-border-light-tertiary,#7a7971);border-radius:4px;background:${tone ? TONES[tone][0] : 'rgba(0,0,0,.25)'};${tone ? `border-color:${TONES[tone][1]};` : ''}font-size:var(--font-size-20,20px);${unknown ? 'opacity:.6;' : ''}">${total}</div>
             </div>
             ${note ? `<div style="text-align:center;font-size:var(--font-size-11,11px);"><em>${note}</em></div>` : ''}
         </div>`;
