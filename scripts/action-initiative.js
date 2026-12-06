@@ -623,6 +623,7 @@ async function declareActivity(activity, combatant, cardId) {
     const group = activity.type === 'attack'
         ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
         : activityGroup(activity);
+    console.log(`${moduleID} | declared ${activity.item?.name} for ${combatant.name}: initiative ${init.total} comes from ${hidden ? 'the secret attack roll' : 'a separate d20'} (${init.formula})`);
     await setInitiative(combatant, group, init.total, cardId);
     if (cardId) await setCardFlag(cardId, 'initiative', init);
 
