@@ -580,6 +580,28 @@ async function addDeferred(combatant, entry) {
 
 /* ---- Declaring ---- */
 
+// The attack roll made when an attack is declared. It stays secret: its total is the creature's initiative, and the
+// same roll is revealed and used on the creature's turn.
+const hiddenRolls = new Map(); // activity uuid -> { total, formula, mode, crit, fumble }
+async function rollHiddenAttack(activity) {
+    const was = deferredRun;
+    deferredRun = true; // lets the roll through the wrapper below
+    try {
+        const rolls = await activity.rollAttack({}, { configure: false }, { create: false });
+        const roll = rolls?.[0];
+        if (!roll) { hiddenRolls.delete(activity.uuid); return null; }
+        const data = {
+            total: roll.total, formula: roll.formula,
+            mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
+            crit: !!roll.isCritical, fumble: !!roll.isFumble
+        };
+        hiddenRolls.set(activity.uuid, data);
+        return data;
+    } finally {
+        deferredRun = was;
+    }
+}
+
 // A quiet d20 (no chat message): ability modifier if there is one, otherwise a flat d20.
 async function rollInitiativeD20(actor, abilityKey) {
     const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
@@ -593,7 +615,11 @@ async function rollInitiativeD20(actor, abilityKey) {
 // Roll initiative for an activity and write it into the activity's chat card.
 async function declareActivity(activity, combatant, cardId) {
     const abilityKey = activity.ability || activity.item?.abilityMod || null;
-    const init = await rollInitiativeD20(activity.actor, abilityKey);
+    // An attack's initiative IS its attack roll (rolled in secret, shown on the creature's turn).
+    const hidden = activity.type === 'attack' ? hiddenRolls.get(activity.uuid) : null;
+    const init = hidden
+        ? { total: hidden.total, formula: hidden.formula, label: 'attack roll' }
+        : await rollInitiativeD20(activity.actor, abilityKey);
     const group = activity.type === 'attack'
         ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
         : activityGroup(activity);
@@ -696,14 +722,20 @@ async function rollAttack(wrapped, config = {}, dialog = {}, message = {}) {
     console.log(`${moduleID} | rollAttack card id for ${activity.item?.name}:`, cardId ?? '(none found)');
     let choice = decisions.get(activity.uuid);
     decisions.delete(activity.uuid);
+    let rolledHere = false;
     if (!choice) { // attack button clicked directly: ask now
         choice = await updateInitiativeConfirmationDialog();
         if (choice === 'cancel') return;
-        if (choice === 'yes') await declareActivity(activity, combatant, cardId);
+        if (choice === 'yes') {
+            await rollHiddenAttack(activity); // the initiative is made from this roll
+            rolledHere = true;
+            await declareActivity(activity, combatant, cardId);
+        }
     }
 
     if (choice === 'yes') {
-        const entry = { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId };
+        if (!rolledHere) await rollHiddenAttack(activity);
+        const entry = { type: 'attack', userId: game.user.id, activityUuid: activity.uuid, messageId: cardId, attackRoll: hiddenRolls.get(activity.uuid) ?? null };
         Hooks.callAll('actionInitiative.deferAttack', entry, { activity, combatant }); // extension point: features may add data
         await addDeferred(combatant, entry);
         // Show the attack and damage rows on the card as "???" until the creature's turn.
@@ -910,8 +942,21 @@ async function runDeferred(combatant, entries, mode, extraAnswers = {}) {
                 const ctx = { combatant, entry, activity, extraAnswers, rollConfig: {}, notes: [] };
                 Hooks.callAll('actionInitiative.preDeferredAttack', ctx);
                 // The result is written into the action's card instead of posting another message.
-                const rolls = await activity.rollAttack(ctx.rollConfig, { configure: false }, messageConfig);
-                const roll = rolls?.[0];
+                // Normally the roll made at declaration is revealed and used. Picking Normal, Advantage or Disadvantage
+                // in the turn prompt rolls the attack again instead (the initiative stays as declared).
+                let roll;
+                if (entry.attackRoll && mode === 'default') {
+                    const s = entry.attackRoll, penalty = ctx.penalty ?? 0;
+                    roll = {
+                        total: s.total + penalty,
+                        formula: penalty ? `${s.formula} ${penalty < 0 ? '-' : '+'} ${Math.abs(penalty)}` : s.formula,
+                        hasAdvantage: s.mode === 'advantage', hasDisadvantage: s.mode === 'disadvantage',
+                        isCritical: s.crit, isFumble: s.fumble
+                    };
+                } else {
+                    const rolls = await activity.rollAttack(ctx.rollConfig, { configure: false }, messageConfig);
+                    roll = rolls?.[0];
+                }
                 if (roll && entry.messageId) {
                     await setCardFlag(entry.messageId, 'attack', {
                         total: roll.total,
