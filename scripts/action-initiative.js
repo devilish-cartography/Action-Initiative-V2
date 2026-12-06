@@ -1078,6 +1078,7 @@ async function gateDamage(wrapped, config = {}, dialog = {}, message = {}) {
             total: rolls.reduce((sum, r) => sum + (r.total ?? 0), 0),
             formula: rolls.map(r => r.formula).join(' + '),
             types: rolls.map(r => r.options?.type).filter(Boolean),
+            parts: rolls.map(r => ({ type: [].concat([...(r.options?.types ?? [])].length ? [...r.options.types] : (r.options?.type ?? [])).join('/'), total: r.total, formula: r.formula })),
             crit: rolls.some(r => r.isCritical)
         });
     }
@@ -1159,7 +1160,11 @@ function drawCard(message, html, source) {
     let damageMarkup = null;
     if (f.damage) {
         const d = f.damage;
-        damageMarkup = rollBox(`Damage${d.crit ? ' (Critical)' : ''}`, d.formula, d.total, d.types.join(', '));
+        // Breakdown by damage type, e.g. "7 slashing (1d8 + 3) · 3 fire (1d6)", when there is more than one part.
+        const breakdown = (d.parts?.length ?? 0) > 1
+            ? d.parts.map(p => `<strong>${p.total}</strong> ${p.type || 'untyped'} <small>(${p.formula})</small>`).join('<br>')
+            : '';
+        damageMarkup = rollBox(`Damage${d.crit ? ' (Critical)' : ''}`, d.formula, d.total, d.parts?.length > 1 ? '' : d.types.join(', '), breakdown);
     } else if (waiting && f.pendingAttack.hasDamage) {
         damageMarkup = rollBox('Damage', '', '???', '', 'rolled after the attack', true);
     }
