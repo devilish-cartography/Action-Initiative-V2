@@ -831,26 +831,32 @@ async function turnPrompt(combatant) {
     const plan = tokenDoc?.getFlag(moduleID, 'plan');
     const hasPlan = !!plan?.points?.length && plan.userId === game.user.id;
     const mine = getDeferred(combatant).filter(e => e.userId === game.user.id);
-    if (!hasPlan && !mine.length) return;
+    // The prompt always opens for the person playing this creature: its player, or the GM for creatures with no
+    // active player owner. It also opens for anyone who declared something for it.
+    const player = combatant.players?.find(u => u.active && !u.isGM);
+    const responsible = player ?? game.users.find(u => u.active && u.isGM);
+    if (!hasPlan && !mine.length && responsible?.id !== game.user.id) return;
 
     const fields = [];
-    if (hasPlan) fields.push(`
+    fields.push(`
         <div class="form-group"><label>Movement</label>
-            <select name="movement">
-                <option value="plan" selected>Use planned path</option>
-                <option value="free">Move elsewhere</option>
+            <select name="movement" ${hasPlan ? '' : 'disabled'}>
+                ${hasPlan
+                    ? '<option value="plan" selected>Use planned path</option><option value="free">Move elsewhere</option>'
+                    : '<option value="free" selected>No planned path (move freely)</option>'}
             </select></div>`);
     const needsRollMode = mine.some(e => e.type !== 'save'); // saves are rolled by the targets, not by this creature
-    if (needsRollMode) fields.push(`
+    fields.push(`
         <div class="form-group"><label>Roll</label>
-            <select name="rollMode">
+            <select name="rollMode" ${needsRollMode ? '' : 'disabled'}>
                 <option value="default" selected>System default</option>
                 <option value="normal">Normal</option>
                 <option value="advantage">Advantage</option>
                 <option value="disadvantage">Disadvantage</option>
             </select></div>
-        <p class="hint">Applies to the attack or check you declared. Anything other than System default
-        replaces whatever advantage or disadvantage the system would have applied.</p>`);
+        <p class="hint">${needsRollMode
+            ? 'Applies to the attack or check you declared. Anything other than System default replaces whatever advantage or disadvantage the system would have applied.'
+            : 'Nothing was declared that needs a roll.'}</p>`);
 
     // Extension point: other features (see scripts/features/) may add their own fields to this prompt.
     // Each extra is { key, html, read(form) }.

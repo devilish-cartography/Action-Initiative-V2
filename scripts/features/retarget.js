@@ -100,7 +100,12 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
     const attack = entries.find(e => e.type === 'attack');
     const activity = attack ? fromUuidSync(attack.activityUuid) : null;
     const attacker = combatant.token?.object;
-    if (!activity || !attacker) return;
+    const placeholder = text => extras.push({
+        key: 'retarget',
+        html: `<div class="form-group"><label>Target</label><select name="retarget" disabled><option value="original">${text}</option></select></div>`,
+        read: () => 'original'
+    });
+    if (!activity || !attacker) return placeholder('No attack declared');
 
     const originalUuids = new Set(attack.originalTargets ?? []);
     const originals = [...originalUuids].map(uuid => fromUuidSync(uuid)?.object).filter(t => t && !isDefeated(t));
@@ -116,7 +121,7 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
         && !originalUuids.has(t.document.uuid)
         && withinReach(attacker, t, reach + moveFeet)
         && coverOf(t).level < 3); // total cover: can't be targeted
-    if (!candidates.length) return;
+    if (!candidates.length) return placeholder(originals.length ? `Original target (${originals.map(t => t.name).join('; ')}). No one else in reach` : 'No one else in reach');
 
     // How far the attacker must walk before the target is in reach, in feet (0 = already there).
     const walkTo = t => {
