@@ -1095,7 +1095,7 @@ function drawCard(message, html, source) {
     const f = message.flags?.[moduleID];
     if (!f) return;
     console.log(`${moduleID} | drawing card ${message.id}: flags =`, Object.keys(f).join(', ') || '(none)');
-    if (!(f.initiative || f.attack || f.damage || f.pendingAttack || f.played)) return;
+    if (!(f.attack || f.damage || f.pendingAttack || f.played)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
     if (el.querySelector(`.${moduleID}-lines, .${moduleID}-result`)) return; // already drawn in this render
@@ -1125,18 +1125,7 @@ function drawCard(message, html, source) {
         </div>`;
 
     const lines = [];
-    // The initiative total would give away the attack roll, so players see "???" until the creature's turn.
-    const initiativeSecret = (!!f.pendingAttack && !f.attack && !f.played) || !!f.hiddenFor;
-    if (f.initiative) {
-        const i = f.initiative;
-        if (!initiativeSecret) {
-            lines.push(rollBox('Initiative', i.formula, i.total, i.label));
-        } else if (game.user.isGM) {
-            lines.push(rollBox('Initiative', i.formula, i.total, i.label, 'hidden from players until the turn'));
-        } else {
-            lines.push(rollBox('Initiative', '', '???', '', 'revealed on the creature\'s turn', true));
-        }
-    }
+    // The initiative roll is not shown on the card at all (the tracker reveals it on the creature's turn).
     // Attack row: the result, or "???" while the attack waits for the creature's turn.
     const waiting = !!f.pendingAttack && !f.attack && !f.played;
     let attackMarkup = null;
