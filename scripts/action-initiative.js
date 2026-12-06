@@ -956,6 +956,8 @@ Hooks.on('combatTurnChange', async combat => {
     const combatant = combat.combatant;
     if (!combatant) return;
     if (game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
+    // While actions are still being declared nobody is taking a turn: no prompt, no start-of-turn rules.
+    if (!combat.started || phaseOf(combat) !== 'active') return;
     // Start-of-turn effect rules (saves, damage) come first. A creature that loses its turn does not get its prompt.
     const gate = await api.turnRules?.beforeTurn(combat, combatant);
     if (gate?.lost) return;
