@@ -1118,7 +1118,7 @@ function drawCard(message, html, source) {
     };
 
     // A roll shown like dnd5e's own roll results: a label, the formula and the total in a box.
-    const TONES = { hit: ['rgba(40,150,60,.45)', '#3fbf5a'], miss: ['rgba(190,40,40,.45)', '#d64545'], mixed: ['rgba(200,140,30,.45)', '#d9a032'] };
+    const TONES = { hit: ['rgba(40,150,60,.45)', '#3fbf5a'], miss: ['rgba(190,40,40,.45)', '#d64545'], resist: ['rgba(215,190,40,.45)', '#e6cc3a'], mixed: ['rgba(200,140,30,.45)', '#d9a032'] };
     const rollBox = (label, formula, total, tag = '', note = '', unknown = false, tone = null) => `
         <div class="dice-roll ${moduleID}-roll" style="margin:4px 0;">
             <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:var(--font-size-12,12px);">
@@ -1144,8 +1144,11 @@ function drawCard(message, html, source) {
         const crit = a.crit ? 'Critical!' : a.fumble ? 'Fumble!' : '';
         // Green if the attack lands, red if it misses (mixed amber when there are several targets). Needs auto-resolve.
         const rows = f.resolution?.kind === 'attack' ? f.resolution.rows ?? [] : [];
-        const lands = rows.filter(r => r.result === 'hit' || r.result === 'crit').length;
-        const tone = !rows.length ? null : lands === rows.length ? 'hit' : lands === 0 ? 'miss' : 'mixed';
+        // Per target: green = hit, yellow = hit but resisted, red = miss or immune.
+        const kind = r => (r.result !== 'hit' && r.result !== 'crit') || r.mitigation === 'immune' ? 'miss'
+            : r.mitigation === 'resist' ? 'resist' : 'hit';
+        const kinds = new Set(rows.map(kind));
+        const tone = !rows.length ? null : kinds.size === 1 ? [...kinds][0] : 'mixed';
         attackMarkup = rollBox('Attack', a.formula, a.total, mode, [crit, a.note].filter(Boolean).join(' · '), false, tone);
     } else if (waiting) {
         attackMarkup = rollBox('Attack', '', '???', '', `rolled on ${f.pendingAttack.creature}'s turn`, true);
