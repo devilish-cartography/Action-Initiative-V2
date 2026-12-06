@@ -5,6 +5,7 @@ depends on them: it only announces what it is doing through hooks, and a feature
 
 | File | What it does | Switch |
 |---|---|---|
+| `cover.js` | Works out cover (half +2 AC, three-quarters +5, total = can't be targeted) from walls and creatures in the way, or from Levels Auto Cover when its answer is clear. Used by Change Target and Auto-resolve. | World setting **Apply cover to attacks**, or remove the file from `esmodules`. |
 | `autoresolve.js` | On the creature's turn: reaction window, hit or miss against AC, damage applied with resistances, effects applied, and forced saves resolved. GM gets Undo / Apply on the card. | World setting **Auto-resolve attacks and saves**, or remove the file from `esmodules`. Switches itself off while Midi QOL is active. |
 | `retarget.js` | On the creature's turn, a stored attack can be aimed at another creature within reach, for -2. | World setting **Allow Changing Targets (-2)**, or remove the file from `esmodules` in `module.json`. |
 
