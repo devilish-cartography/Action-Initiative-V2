@@ -28,3 +28,8 @@ depends on them: it only announces what it is doing through hooks, and a feature
 
 Create a new file here, give it its own setting, listen to the hooks above, and add it to
 `esmodules` in `module.json`.
+
+## turnrules.js: start-of-turn and end-of-turn effect rules
+A "Turn rule" section on every Active Effect sheet: repeat saves, damage each turn, save-or-lose-the-turn, a d4 roll,
+a condition until the next turn, creatures grappling the owner. Start rules run before the creature's prompt, end rules
+when the turn moves on. See docs/TURN-SAVES-CATALOGUE.md for the patterns it covers.

@@ -17,7 +17,8 @@
         "./scripts/action-initiative.js",
         "./scripts/features/cover.js",
         "./scripts/features/retarget.js",
-        "./scripts/features/autoresolve.js"
+        "./scripts/features/autoresolve.js",
+        "./scripts/features/turnrules.js"
     ],
     "styles": [],
     "packs": [

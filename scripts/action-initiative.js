@@ -464,6 +464,11 @@ async function activateRound(combat) {
 // Ending a turn first pulls the next creature up the list, then Foundry moves on to it.
 async function nextTurnWrapper(wrapped, ...args) {
     const t0 = performance.now();
+    // End-of-turn effect rules for the creature whose turn is ending.
+    if (phaseOf(this) === 'active' && this.combatant) {
+        try { await api.turnRules?.end(this.id, this.combatant.id); }
+        catch (err) { console.error(`${moduleID} | end-of-turn rules failed`, err); }
+    }
     if (phaseOf(this) === 'active') {
         if (game.user.isGM) await promoteNext(this.id);
         else if (socket) await socket.executeAsGM('promoteNext', this.id);
@@ -951,6 +956,9 @@ Hooks.on('combatTurnChange', async combat => {
     const combatant = combat.combatant;
     if (!combatant) return;
     if (game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
+    // Start-of-turn effect rules (saves, damage) come first. A creature that loses its turn does not get its prompt.
+    const gate = await api.turnRules?.beforeTurn(combat, combatant);
+    if (gate?.lost) return;
     await turnPrompt(combatant);
 });
 
@@ -1169,7 +1177,7 @@ async function promptSave(p) {
     });
     if (go !== 'roll') return null;
 
-    const activity = fromUuidSync(p.activityUuid);
+    const activity = p.activityUuid ? fromUuidSync(p.activityUuid) : null;
     const data = { speaker: ChatMessage.getSpeaker({ actor, scene: canvas.scene, token: tokenDoc }) };
     if (activity && p.cardId) data.system = { ...activity.messageSources, origin: p.cardId };
     const rolls = await actor.rollSavingThrow({ ability: p.ability, target: p.dc ?? undefined }, {}, { data });
