@@ -1112,14 +1112,15 @@ function drawCard(message, html, source) {
     };
 
     // A roll shown like dnd5e's own roll results: a label, the formula and the total in a box.
-    const rollBox = (label, formula, total, tag = '', note = '', unknown = false) => `
+    const TONES = { hit: ['rgba(40,150,60,.45)', '#3fbf5a'], miss: ['rgba(190,40,40,.45)', '#d64545'], mixed: ['rgba(200,140,30,.45)', '#d9a032'] };
+    const rollBox = (label, formula, total, tag = '', note = '', unknown = false, tone = null) => `
         <div class="dice-roll ${moduleID}-roll" style="margin:4px 0;">
             <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:var(--font-size-12,12px);">
                 <strong>${label}</strong><span>${tag}</span>
             </div>
             <div class="dice-result">
                 <div class="dice-formula" style="text-align:center;font-size:var(--font-size-11,11px);opacity:.8;">${formula ?? ''}</div>
-                <h4 class="dice-total" style="margin:2px auto;padding:4px 0;text-align:center;border:1px solid var(--color-border-light-tertiary,#7a7971);border-radius:4px;background:rgba(0,0,0,.25);font-size:var(--font-size-20,20px);${unknown ? 'opacity:.6;' : ''}">${total}</h4>
+                <h4 class="dice-total" style="margin:2px auto;padding:4px 0;text-align:center;border:1px solid var(--color-border-light-tertiary,#7a7971);border-radius:4px;background:${tone ? TONES[tone][0] : 'rgba(0,0,0,.25)'};${tone ? `border-color:${TONES[tone][1]};` : ''}font-size:var(--font-size-20,20px);${unknown ? 'opacity:.6;' : ''}">${total}</h4>
             </div>
             ${note ? `<div style="text-align:center;font-size:var(--font-size-11,11px);"><em>${note}</em></div>` : ''}
         </div>`;
@@ -1135,7 +1136,11 @@ function drawCard(message, html, source) {
         const a = f.attack;
         const mode = a.mode === 'advantage' ? 'Advantage' : a.mode === 'disadvantage' ? 'Disadvantage' : '';
         const crit = a.crit ? 'Critical!' : a.fumble ? 'Fumble!' : '';
-        attackMarkup = rollBox('Attack', a.formula, a.total, mode, [crit, a.note].filter(Boolean).join(' · '));
+        // Green if the attack lands, red if it misses (mixed amber when there are several targets). Needs auto-resolve.
+        const rows = f.resolution?.kind === 'attack' ? f.resolution.rows ?? [] : [];
+        const lands = rows.filter(r => r.result === 'hit' || r.result === 'crit').length;
+        const tone = !rows.length ? null : lands === rows.length ? 'hit' : lands === 0 ? 'miss' : 'mixed';
+        attackMarkup = rollBox('Attack', a.formula, a.total, mode, [crit, a.note].filter(Boolean).join(' · '), false, tone);
     } else if (waiting) {
         attackMarkup = rollBox('Attack', '', '???', '', `rolled on ${f.pendingAttack.creature}'s turn`, true);
     }
