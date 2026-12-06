@@ -420,6 +420,7 @@ async function resolveDamage(activity, rows, cardId, { crit = false, multiplierO
             total: shown.reduce((sum, r) => sum + r.total, 0),
             formula: shown.map(r => r.formula).join(' + '),
             types: shown.map(r => r.options?.type).filter(Boolean),
+            parts: shown.map(r => ({ type: [].concat([...(r.options?.types ?? [])].length ? [...r.options.types] : (r.options?.type ?? [])).join('/'), total: r.total, formula: r.formula })),
             crit: shown === critRolls
         });
     }
