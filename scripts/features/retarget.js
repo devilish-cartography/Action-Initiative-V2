@@ -28,7 +28,30 @@ Hooks.once('init', () => {
     });
 });
 
+Hooks.once('init', () => {
+    game.settings.register(MODULE_ID, 'retargetMovement', {
+        name: 'Count movement when changing targets',
+        hint: 'A creature making a melee attack may pick a target it could walk up to this turn: its reach plus its speed. Speed comes from the character sheet, so Haste, Longstrider, Expeditious Retreat and the like are counted. For anything else, give the creature an Active Effect with the key flags.action-initiative.extraMovement (mode Add, value in feet). Ranged attacks only use their range.',
+        scope: 'world',
+        config: true,
+        type: Boolean,
+        default: true
+    });
+});
+
 const enabled = () => game.settings.get(MODULE_ID, 'enableRetarget');
+
+// Feet a creature can move this turn: its best walking or flying speed from the sheet (spell and feature effects
+// such as Haste are already in it), plus any extra from the flag below. Metres are converted to feet.
+function movementOf(token) {
+    if (!game.settings.get(MODULE_ID, 'retargetMovement')) return 0;
+    const m = token.actor?.system?.attributes?.movement;
+    if (!m) return 0;
+    const factor = m.units === 'm' ? 10 / 3 : m.units === 'km' ? 3280 : m.units === 'mi' ? 5280 : 1;
+    const speed = Math.max(Number(m.walk) || 0, Number(m.fly) || 0) * factor;
+    const extra = Number(token.actor.getFlag(MODULE_ID, 'extraMovement')) || 0;
+    return Math.max(0, speed + extra);
+}
 
 /* ---- Helpers ---- */
 
@@ -82,6 +105,8 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
     const originalUuids = new Set(attack.originalTargets ?? []);
     const originals = [...originalUuids].map(uuid => fromUuidSync(uuid)?.object).filter(t => t && !isDefeated(t));
     const reach = reachOf(activity);
+    const melee = activity.attack?.type?.value !== 'ranged';
+    const moveFeet = melee ? movementOf(attacker) : 0; // only melee attackers need to walk up to a target
     const coverOf = t => globalThis.ActionInitiativeAPI?.cover?.measure(attacker, t) ?? { level: 0, label: '' };
     const candidates = canvas.tokens.placeables.filter(t =>
         t.document.id !== attacker.document.id
@@ -89,15 +114,24 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
         && !t.document.hidden
         && !isDefeated(t)
         && !originalUuids.has(t.document.uuid)
-        && withinReach(attacker, t, reach)
+        && withinReach(attacker, t, reach + moveFeet)
         && coverOf(t).level < 3); // total cover: can't be targeted
     if (!candidates.length) return;
 
-    const withCover = t => { const c = coverOf(t); return c.label ? `${t.name}, ${c.label}` : t.name; };
+    // How far the attacker must walk before the target is in reach, in feet (0 = already there).
+    const walkTo = t => {
+        if (!moveFeet) return 0;
+        let d;
+        try { d = canvas.grid.measurePath([attacker.center, t.center]).distance; } catch { return 0; }
+        const allowance = ((attacker.document.width + t.document.width) / 2 - 1) * canvas.grid.distance;
+        return Math.max(0, Math.ceil(d - allowance - reach - 0.01));
+    };
+    const moveText = t => { const w = walkTo(t); return w > 0 ? `move ${w} ft first` : ''; };
+    const withCover = t => { const c = coverOf(t); return [t.name, moveText(t), c.label].filter(Boolean).join(', '); };
     const originalLabel = originals.length ? originals.map(withCover).join('; ') : 'none available';
     const options = [`<option value="original" ${originals.length ? 'selected' : ''}>Original target (${originalLabel})</option>`]
         .concat(candidates.map((t, i) =>
-            `<option value="${t.document.uuid}" ${!originals.length && i === 0 ? 'selected' : ''}>${t.name} (${PENALTY} to the attack${coverOf(t).label ? `, ${coverOf(t).label}` : ''})</option>`));
+            `<option value="${t.document.uuid}" ${!originals.length && i === 0 ? 'selected' : ''}>${t.name} (${[`${PENALTY} to the attack`, moveText(t), coverOf(t).label].filter(Boolean).join(', ')})</option>`));
 
     extras.push({
         key: 'retarget',
@@ -105,7 +139,7 @@ Hooks.on('actionInitiative.turnPromptFields', ({ combatant, entries, extras }) =
             <div class="form-group"><label>Target</label>
                 <select name="retarget">${options.join('')}</select></div>
             <p class="hint">Changing targets is a last-minute decision: the attack gets ${PENALTY}.
-            Only creatures within reach are listed.</p>`,
+            Only creatures within reach${moveFeet ? ` or within ${Math.round(moveFeet)} ft of walking` : ''} are listed.${moveFeet ? ' Move the token yourself before the attack if it says to.' : ''}</p>`,
         read: form => form?.elements?.retarget?.value ?? 'original'
     });
 });
