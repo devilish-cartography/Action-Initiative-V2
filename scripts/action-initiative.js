@@ -669,7 +669,10 @@ async function applyInitiativeExtras(actor, total, natural) {
 async function rollInitiativeD20(actor, abilityKey) {
     const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
     const hasMod = Number.isFinite(mod);
-    const { bonus, mode } = initiativeExtras(actor);
+    // Condition penalties (and, for attacks, Bless and the like) are already inside an attack roll, so they are only
+    // added here, to the d20 used when the action has no attack roll.
+    const { bonus: feats, mode } = initiativeExtras(actor);
+    const bonus = feats + (Number(actor.conditionRollReduction) || 0);
     const die = mode > 0 ? '2d20kh' : mode < 0 ? '2d20kl' : '1d20';
     const roll = new Roll(die + (hasMod ? ' + @mod' : '') + (bonus ? ' + @bonus' : ''), { mod, bonus });
     await roll.evaluate();
