@@ -635,14 +635,18 @@ async function rollHiddenAttack(activity) {
     }
 }
 
-// What the creature's own initiative settings add on top of a roll: feats such as Alert, Remarkable Athlete or
-// Jack of All Trades, extra initiative bonuses and conditions (flat), and advantage or disadvantage on initiative.
+// What the creature's initiative feats add on top of a roll: Alert, Remarkable Athlete or Jack of All Trades (flat),
+// and advantage or disadvantage on initiative.
 // The initiative's own ability modifier (e.g. Dexterity) is left out because the roll being used already has its
 // own modifier.
 function initiativeExtras(actor) {
     const init = actor?.system?.attributes?.init;
     if (!init) return { bonus: 0, mode: 0 };
-    const bonus = (Number(init.total) || 0) - (Number(init.mod) || 0);
+    // Feats only: Alert's flat +5 (2014 rules), and the proficiency part (Alert in the 2024 rules, Jack of All Trades,
+    // Remarkable Athlete). Not counted: the sheet's own initiative bonus, ability check bonuses, condition penalties.
+    let bonus = 0;
+    if (actor.flags?.dnd5e?.initiativeAlert && globalThis.dnd5e?.settings?.rulesVersion === 'legacy') bonus += 5;
+    if (Number.isNumeric(init.prof?.term)) bonus += Number(init.prof.flat) || 0;
     const mode = Math.sign(Number(init.roll?.mode) || 0);
     return { bonus: Number.isFinite(bonus) ? bonus : 0, mode };
 }
