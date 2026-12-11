@@ -625,7 +625,8 @@ async function rollHiddenAttack(activity) {
         const data = {
             total: roll.total, formula: roll.formula,
             mode: roll.hasAdvantage ? 'advantage' : roll.hasDisadvantage ? 'disadvantage' : 'normal',
-            crit: !!roll.isCritical, fumble: !!roll.isFumble
+            crit: !!roll.isCritical, fumble: !!roll.isFumble,
+            natural: roll.d20?.total ?? roll.terms?.[0]?.total
         };
         hiddenRolls.set(activity.uuid, data);
         return data;
@@ -634,11 +635,38 @@ async function rollHiddenAttack(activity) {
     }
 }
 
-// A quiet d20 (no chat message): ability modifier if there is one, otherwise a flat d20.
+// What the creature's own initiative settings add on top of a roll: feats such as Alert, Remarkable Athlete or
+// Jack of All Trades, initiative bonuses and conditions (flat), and advantage or disadvantage on initiative.
+// The ability modifier is left out because the roll being used already has its own modifier.
+function initiativeExtras(actor) {
+    const init = actor?.system?.attributes?.init;
+    if (!init) return { bonus: 0, mode: 0 };
+    const bonus = (Number(init.total) || 0) - (Number(init.mod) || 0);
+    const mode = Math.sign(Number(init.roll?.mode) || 0);
+    return { bonus: Number.isFinite(bonus) ? bonus : 0, mode };
+}
+
+// The bonus and advantage applied to a roll that is already made (the secret attack roll). The attack itself is left
+// untouched; only the initiative number changes. Returns the adjusted total.
+async function applyInitiativeExtras(actor, total, natural) {
+    const { bonus, mode } = initiativeExtras(actor);
+    let delta = 0;
+    if (mode && Number.isFinite(natural)) {
+        const second = new Roll('1d20');
+        await second.evaluate();
+        delta = mode > 0 ? Math.max(0, second.total - natural) : Math.min(0, second.total - natural);
+    }
+    return { total: total + bonus + delta, bonus, mode, delta };
+}
+
+// A quiet d20 (no chat message): ability modifier if there is one, otherwise a flat d20. Includes the creature's
+// initiative bonus and advantage.
 async function rollInitiativeD20(actor, abilityKey) {
     const mod = abilityKey ? actor.system.abilities?.[abilityKey]?.mod : undefined;
     const hasMod = Number.isFinite(mod);
-    const roll = new Roll(hasMod ? '1d20 + @mod' : '1d20', { mod });
+    const { bonus, mode } = initiativeExtras(actor);
+    const die = mode > 0 ? '2d20kh' : mode < 0 ? '2d20kl' : '1d20';
+    const roll = new Roll(die + (hasMod ? ' + @mod' : '') + (bonus ? ' + @bonus' : ''), { mod, bonus });
     await roll.evaluate();
     const label = hasMod ? (CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey) : 'flat d20';
     return { total: roll.total, formula: roll.formula, label };
@@ -649,9 +677,14 @@ async function declareActivity(activity, combatant, cardId) {
     const abilityKey = activity.ability || activity.item?.abilityMod || null;
     // An attack's initiative IS its attack roll (rolled in secret, shown on the creature's turn).
     const hidden = activity.type === 'attack' ? hiddenRolls.get(activity.uuid) : null;
-    const init = hidden
-        ? { total: hidden.total, formula: hidden.formula, label: 'attack roll' }
-        : await rollInitiativeD20(activity.actor, abilityKey);
+    let init;
+    if (hidden) {
+        const x = await applyInitiativeExtras(activity.actor, hidden.total, hidden.natural);
+        init = { total: x.total, formula: hidden.formula, label: 'attack roll' };
+        if (x.bonus || x.mode) console.log(`${moduleID} | initiative feats for ${combatant.name}: bonus ${x.bonus}, ${x.mode > 0 ? 'advantage' : x.mode < 0 ? 'disadvantage' : 'no advantage'} (${x.delta >= 0 ? '+' : ''}${x.delta} from the second d20)`);
+    } else {
+        init = await rollInitiativeD20(activity.actor, abilityKey);
+    }
     const group = activity.type === 'attack'
         ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
         : activityGroup(activity);
