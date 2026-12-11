@@ -635,13 +635,13 @@ async function rollHiddenAttack(activity) {
     }
 }
 
-// What the creature's own initiative settings add on top of a roll: feats such as Alert, Remarkable Athlete or
-// Jack of All Trades, initiative bonuses and conditions (flat), and advantage or disadvantage on initiative.
-// The ability modifier is left out because the roll being used already has its own modifier.
+// What the creature's own initiative settings add to a roll: advantage or disadvantage on initiative only.
+// Flat initiative bonuses (Alert, Jack of All Trades, sheet bonuses) are deliberately NOT added: this system's
+// initiative already comes from the action's own roll, which has its own modifiers.
 function initiativeExtras(actor) {
     const init = actor?.system?.attributes?.init;
     if (!init) return { bonus: 0, mode: 0 };
-    const bonus = (Number(init.total) || 0) - (Number(init.mod) || 0);
+    const bonus = 0;
     const mode = Math.sign(Number(init.roll?.mode) || 0);
     return { bonus: Number.isFinite(bonus) ? bonus : 0, mode };
 }
