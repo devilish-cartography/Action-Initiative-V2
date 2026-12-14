@@ -38,7 +38,7 @@ function registerRollWrappers() {
 }
 
 Hooks.once('init', () => {
-    Object.assign(api, { setCardFlag, focusChat, getCombatantFor, midiActive, promptSave });
+    Object.assign(api, { setCardFlag, focusChat, getCombatantFor, midiActive, promptSave, initiativeGroupInfo });
     libWrapper.register(moduleID, 'CONFIG.Combat.documentClass.prototype._sortCombatants', newSortCombatants, 'OVERRIDE');
     libWrapper.register(moduleID, 'CONFIG.Token.objectClass.prototype._drawEffects', drawTargets, 'WRAPPER');
     registerRollWrappers();
@@ -742,9 +742,7 @@ async function declareActivity(activity, combatant, cardId) {
     } else {
         init = await rollInitiativeD20(activity.actor, abilityKey);
     }
-    const group = activity.type === 'attack'
-        ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
-        : activityGroup(activity);
+    const group = activityGroup(activity);
     console.log(`${moduleID} | declared ${activity.item?.name} for ${combatant.name}: initiative ${init.total} comes from ${hidden ? 'the secret attack roll' : 'a separate d20'} (${init.formula})`);
     await setInitiative(combatant, group, init.total, cardId);
     if (cardId) await setCardFlag(cardId, 'initiative', init);
@@ -863,9 +861,7 @@ async function useActivity(wrapped, ...args) {
 async function declareForMidi(activity, combatant) {
     const abilityKey = activity.ability || activity.item?.abilityMod || null;
     const init = await rollInitiativeD20(activity.actor, abilityKey);
-    const group = activity.type === 'attack'
-        ? (activity.attack?.type?.value === 'ranged' ? 2 : 1)
-        : activityGroup(activity);
+    const group = activityGroup(activity);
 
     const item = activity.item;
     const content = `<div style="display:flex;gap:8px;align-items:center;">
@@ -1003,13 +999,25 @@ function storableConfig(config) {
     }
 }
 
-// 3 = support / no damage, 2 = ranged or spell damage, 1 = touch / melee damage.
-function activityGroup(activity) {
-    if (activity.type === 'heal') return 3;
+// Which part of the order an activity belongs to: 3 = support / no damage, 2 = ranged or spell damage,
+// 1 = touch / melee damage. Decided from the activity's own data, so it covers every spell, feature and item,
+// official or homebrew. Returns the group and the reason (the reason is used by tools/scan-initiative-groups.js).
+function initiativeGroupInfo(activity) {
+    const range = activity.range ?? {};
+    const closeRange = range.units === 'touch' || (range.units === 'ft' && Number(range.value) > 0 && Number(range.value) <= 5);
+    if (activity.type === 'attack') {
+        const kind = activity.attack?.type?.value;
+        if (kind === 'ranged') return { group: 2, why: 'ranged attack' };
+        if (kind === 'melee') return { group: 1, why: 'melee attack' };
+        return closeRange ? { group: 1, why: 'attack with no melee/ranged type, short range' }
+            : { group: 2, why: 'attack with no melee/ranged type, long range' };
+    }
+    if (activity.type === 'heal') return { group: 3, why: 'healing' };
     const dealsDamage = (activity.damage?.parts?.length ?? 0) > 0 || activity.type === 'damage';
-    if (!dealsDamage) return 3;
-    return activity.range?.units === 'touch' ? 1 : 2;
+    if (!dealsDamage) return { group: 3, why: `${activity.type} with no damage` };
+    return closeRange ? { group: 1, why: 'damage at touch or 5 ft' } : { group: 2, why: 'damage at range or in an area' };
 }
+const activityGroup = activity => initiativeGroupInfo(activity).group;
 
 // Initiative is stored as group.total (+ Dex tiebreak), e.g. 2.17 or 1.1514.
 async function setInitiative(combatant, group, total, chatMessageID) {
@@ -1042,9 +1050,12 @@ async function updateInitiativeConfirmationDialog() {
 /*  The creature's turn: movement, roll mode, then the stored rolls    */
 /* ------------------------------------------------------------------ */
 
-Hooks.on('combatTurnChange', async combat => {
+Hooks.on('combatTurnChange', async (combat, prior, current) => {
     const combatant = combat.combatant;
     if (!combatant) return;
+    // The round itself changed (new round, or going back): turn 0 of the new round is not a creature taking its turn,
+    // and the round is only reset (back to declaring) a moment later. No messages to reveal, no prompt.
+    if (prior && current && prior.round !== current.round) return;
     if (game.user.id === game.users.find(u => u.active && u.isGM)?.id) await revealMessagesFor(combatant);
     // While actions are still being declared nobody is taking a turn: no prompt, no start-of-turn rules.
     if (!combat.started || phaseOf(combat) !== 'active') return;
