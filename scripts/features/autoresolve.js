@@ -178,7 +178,7 @@ api.socketFns.arApplyEffects = async (tokenUuid, activityUuid, saved = false) =>
 /*  The reaction window                                                */
 /* ------------------------------------------------------------------ */
 
-const openWindows = new Map();   // windowId -> dialog (on each client)
+const openWindows = new Map();   // windowId -> { dialog } (on each client; the dialog changes between the two steps)
 const waiting = new Map();       // windowId -> { chosen, timer, finish } (on the resolving client)
 
 // Reactions a creature could use right now (actions marked Reaction, and features usable as one).
@@ -195,6 +195,8 @@ function reactionsOf(combatant) {
             found.push({
                 key: `${combatant.id}|${activity.uuid}`,
                 label: `${combatant.name}: ${item.name}${activities.size > 1 ? ` (${activity.name})` : ''}`,
+                who: combatant.name,
+                what: `${item.name}${activities.size > 1 ? ` (${activity.name})` : ''}`,
                 icon: 'fa-solid fa-bolt',
                 activity
             });
@@ -213,51 +215,92 @@ function reactingCombatants(exceptId, user = null) {
 }
 
 // Runs on every client: show this player's creatures' reactions.
+// Step 1 is a small question ("Use a reaction?"). Only if the player says yes does step 2 open, listing the
+// reactions in a narrow box, grouped by creature. One countdown runs across both steps.
+const esc = text => foundry.utils.escapeHTML(String(text ?? ''));
+
 api.socketFns.arOpenReactions = async ({ windowId, resolverId, text, seconds, exceptId }) => {
     if (game.user.isGM) return;
     const options = reactingCombatants(exceptId, game.user).flatMap(c => reactionsOf(c));
     if (!options.length) return;
 
-    const dialog = new foundry.applications.api.DialogV2({
+    const holder = { dialog: null };
+    openWindows.set(windowId, holder);
+    const end = Date.now() + seconds * 1000;
+
+    const useReaction = async option => {
+        await api.socket.executeAsUser('arReactionChosen', resolverId, windowId);
+        await api.socket.executeForEveryone('arCloseReactions', windowId);
+        try {
+            await option.activity.use({}, {}, {});
+        } finally {
+            await api.socket.executeAsUser('arReactionDone', resolverId, windowId);
+        }
+    };
+
+    // Step 2: the list.
+    const openList = async () => {
+        const groups = new Map();
+        for (const o of options) {
+            if (!groups.has(o.who)) groups.set(o.who, []);
+            groups.get(o.who).push(o);
+        }
+        const css = 'flex:1 1 45%;white-space:normal;line-height:1.2;padding:6px 8px;';
+        const body = [...groups].map(([who, list]) => `
+            <div style="font-size:12px;text-transform:uppercase;letter-spacing:.06em;opacity:.7;margin:10px 0 4px">${esc(who)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px">${list.map(o =>
+                `<button type="button" data-ai-reaction="${esc(o.key)}" style="${css}"><i class="${o.icon}"></i> ${esc(o.what)}</button>`).join('')}</div>`).join('');
+        const dialog = new foundry.applications.api.DialogV2({
+            window: { title: 'Choose a reaction' },
+            position: { width: 420 },
+            content: `<p class="${MODULE_ID}-countdown"></p>${body}`,
+            buttons: [{ action: 'none', label: 'Never mind, no reaction', default: true }],
+            submit: async () => {}
+        });
+        holder.dialog = dialog;
+        await dialog.render({ force: true });
+        dialog.element?.querySelectorAll('[data-ai-reaction]').forEach(button => {
+            button.addEventListener('click', async event => {
+                event.preventDefault();
+                const option = options.find(o => o.key === button.dataset.aiReaction);
+                if (option) await useReaction(option);
+            });
+        });
+    };
+
+    // Step 1: the question.
+    const first = new foundry.applications.api.DialogV2({
         window: { title: 'Reaction?' },
-        content: `<p>${text}</p><p class="${MODULE_ID}-countdown"></p>`,
+        position: { width: 360 },
+        content: `<p>${text}</p><p>Use a reaction?</p><p class="${MODULE_ID}-countdown"></p>`,
         buttons: [
-            ...options.map(o => ({ action: o.key, label: o.label, icon: o.icon })),
-            { action: 'none', label: 'No reaction', default: true }
+            { action: 'show', label: 'Yes, show reactions' },
+            { action: 'none', label: 'No', default: true }
         ],
         submit: async result => {
-            if (!result || result === 'none') return;
-            const option = options.find(o => o.key === result);
-            if (!option) return;
-            await api.socket.executeAsUser('arReactionChosen', resolverId, windowId);
-            await api.socket.executeForEveryone('arCloseReactions', windowId);
-            try {
-                await option.activity.use({}, {}, {});
-            } finally {
-                await api.socket.executeAsUser('arReactionDone', resolverId, windowId);
-            }
+            if (result === 'show') await openList();
         }
     });
-    openWindows.set(windowId, dialog);
-    await dialog.render({ force: true });
+    holder.dialog = first;
+    await first.render({ force: true });
 
-    const end = Date.now() + seconds * 1000;
     const tick = setInterval(() => {
         const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-        const el = dialog.element?.querySelector(`.${MODULE_ID}-countdown`);
+        const dialog = holder.dialog;
+        const el = dialog?.element?.querySelector(`.${MODULE_ID}-countdown`);
         if (el) el.textContent = `Closes in ${left}s`;
-        if (!dialog.element || left <= 0) {
+        if (left <= 0 || !openWindows.has(windowId)) {
             clearInterval(tick);
             openWindows.delete(windowId);
-            if (dialog.element) dialog.close();
+            if (dialog?.element) dialog.close();
         }
     }, 250);
 };
 
 api.socketFns.arCloseReactions = async windowId => {
-    const dialog = openWindows.get(windowId);
+    const holder = openWindows.get(windowId);
     openWindows.delete(windowId);
-    if (dialog?.element) await dialog.close();
+    if (holder?.dialog?.element) await holder.dialog.close();
 };
 
 api.socketFns.arReactionChosen = async windowId => {
