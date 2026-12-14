@@ -1348,30 +1348,36 @@ async function setCardFlag(messageId, key, value) {
 }
 
 // Draw the initiative, attack and damage results inside the action's own chat card.
+// The creature's token picture at the top left of every card it speaks, including the system's own cards (spell
+// cards, damage rolls) and not only the ones this module draws.
+function addPortrait(message, el) {
+    const header = el?.querySelector?.('.message-header');
+    if (!header || header.querySelector(`.${moduleID}-portrait`)) return;
+    const speaker = message.speaker ?? {};
+    if (!speaker.token && !speaker.actor) return;
+    const scene = (speaker.scene ? game.scenes.get(speaker.scene) : null) ?? canvas.scene;
+    const tokenDoc = speaker.token ? (scene?.tokens?.get(speaker.token) ?? canvas.scene?.tokens?.get(speaker.token)) : null;
+    const actor = game.actors.get(speaker.actor) ?? tokenDoc?.actor;
+    const src = tokenDoc?.texture?.src ?? actor?.prototypeToken?.texture?.src ?? actor?.img;
+    if (!src) return;
+    const img = document.createElement('img');
+    img.className = `${moduleID}-portrait`;
+    img.src = src;
+    img.alt = '';
+    img.style.cssText = 'width:36px;height:36px;object-fit:contain;border:none;flex:0 0 36px;margin-right:6px;';
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.prepend(img);
+}
+
 function drawCard(message, html, source) {
+    addPortrait(message, html instanceof HTMLElement ? html : html?.[0]);
     const f = message.flags?.[moduleID];
     if (!f) return;
     console.log(`${moduleID} | drawing card ${message.id}: flags =`, Object.keys(f).join(', ') || '(none)');
     if (!(f.attack || f.damage || f.pendingAttack || f.played)) return;
     const el = html instanceof HTMLElement ? html : html?.[0];
     if (!el) { console.warn(`${moduleID} | card ${message.id}: no HTML element to draw into`); return; }
-    // The creature's token picture at the top left of the card.
-    const header = el.querySelector('.message-header');
-    if (header && !header.querySelector(`.${moduleID}-portrait`)) {
-        const speaker = message.speaker ?? {};
-        const tokenDoc = (speaker.scene ? game.scenes.get(speaker.scene) : canvas.scene)?.tokens?.get(speaker.token);
-        const src = tokenDoc?.texture?.src ?? game.actors.get(speaker.actor)?.prototypeToken?.texture?.src ?? game.actors.get(speaker.actor)?.img;
-        if (src) {
-            const img = document.createElement('img');
-            img.className = `${moduleID}-portrait`;
-            img.src = src;
-            img.alt = '';
-            img.style.cssText = 'width:36px;height:36px;object-fit:contain;border:none;flex:0 0 36px;margin-right:6px;';
-            header.style.display = 'flex';
-            header.style.alignItems = 'center';
-            header.prepend(img);
-        }
-    }
     if (el.querySelector(`.${moduleID}-lines, .${moduleID}-result`)) return; // already drawn in this render
 
     const swapButton = (action, markup) => {
