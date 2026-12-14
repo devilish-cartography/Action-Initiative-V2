@@ -146,6 +146,30 @@ Hooks.once('ready', () => {
     }
 });
 
+// The dnd5e setting "Movement Automation: full" stops tokens at creatures that block them, and it treats a planned
+// path like a real move. While a creature's owner is planning (declaring phase), those checks are skipped, so a plan
+// can pass through anyone. The real move on the creature's turn is still checked (see "playPlannedMove").
+Hooks.once('ready', () => {
+    const planningToken = token => !!token?.document?.isOwner && planningActive(token.document);
+    const wrap = (name, fn) => {
+        try { libWrapper.register(moduleID, `CONFIG.Token.objectClass.prototype.${name}`, fn, 'WRAPPER'); }
+        catch (err) { console.warn(`${moduleID} | could not wrap ${name} for planning past creatures`, err); }
+    };
+    wrap('constrainMovementPath', function (wrapped, waypoints, options = {}) {
+        return wrapped(waypoints, planningToken(this) ? { ...options, ignoreTokens: true } : options);
+    });
+    wrap('findMovementPath', function (wrapped, waypoints, options) {
+        if (!planningToken(this)) return wrapped(waypoints, options);
+        // Skip the system's version (which stops in front of blocking creatures) and use Foundry's own.
+        const base = Object.getPrototypeOf(CONFIG.Token.objectClass.prototype);
+        return base.findMovementPath.call(this, waypoints, options);
+    });
+    wrap('_getDragConstrainOptions', function (wrapped, ...args) {
+        const options = wrapped(...args);
+        return planningToken(this) ? { ...options, ignoreTokens: true } : options;
+    });
+});
+
 Hooks.once('ready', () => {
     if (game.settings.get(moduleID, 'timerStartTime')) startTimer();
     if (midiActive()) {
@@ -1071,7 +1095,7 @@ async function turnPrompt(combatant) {
         if (movement === 'plan') {
             const result = await playPlannedMove(tokenDoc, plan);
             // The path was cut short: an attack whose target is now out of reach gets a chance to pick another.
-            if (result?.blocker) {
+            if (result?.stopped) {
                 for (const entry of mine.filter(e => e.type === 'attack')) {
                     try { await api.retargetAfterMove?.({ combatant, entry, extraAnswers, tokenDoc }); }
                     catch (err) { console.error(`${moduleID} | choosing a new target after a stopped move failed`, err); }
@@ -1730,10 +1754,20 @@ async function playPlannedMove(tokenDoc, plan) {
     } finally {
         planBypass = false;
     }
-    if (blocker) {
-        await ChatMessage.create({ content: `<em>${tokenDoc.name}'s move was stopped by ${blocker.name}.</em>` });
+    // The system (dnd5e "Movement Automation") may also cut the move short itself: if the token did not get where the
+    // path ended, it was stopped by something, and the attack's target may be out of reach.
+    let stopped = !!blocker;
+    let stoppedBy = blocker;
+    const last = plan.points.at(-1);
+    if (!stopped && last && canvas?.ready && Math.hypot(tokenDoc.x - last.x, tokenDoc.y - last.y) > canvas.grid.size / 2) {
+        stopped = true;
+        const others = canvas.scene.tokens.filter(d => blocksMove(tokenDoc, d));
+        stoppedBy = others.sort((a, b) => Math.hypot(a.x - tokenDoc.x, a.y - tokenDoc.y) - Math.hypot(b.x - tokenDoc.x, b.y - tokenDoc.y))[0] ?? null;
     }
-    return { blocker };
+    if (stopped) {
+        await ChatMessage.create({ content: `<em>${tokenDoc.name}'s move was stopped${stoppedBy ? ` by ${stoppedBy.name}` : ''}.</em>` });
+    }
+    return { blocker: stoppedBy, stopped };
 }
 
 
