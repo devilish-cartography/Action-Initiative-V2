@@ -690,26 +690,40 @@ async function rollHiddenAttack(activity) {
 // own modifier.
 function initiativeExtras(actor) {
     const init = actor?.system?.attributes?.init;
-    if (!init) return { bonus: 0, mode: 0 };
+    if (!init) return { bonus: 0, mode: 0, minDie: 0 };
     // Feats only: Alert's flat +5 (2014 rules), and the proficiency part (Alert in the 2024 rules, Jack of All Trades,
     // Remarkable Athlete). Not counted: the sheet's own initiative bonus, ability check bonuses, condition penalties.
     let bonus = 0;
     if (actor.flags?.dnd5e?.initiativeAlert && globalThis.dnd5e?.settings?.rulesVersion === 'legacy') bonus += 5;
     if (Number.isNumeric(init.prof?.term)) bonus += Number(init.prof.flat) || 0;
     const mode = Math.sign(Number(init.roll?.mode) || 0);
-    return { bonus: Number.isFinite(bonus) ? bonus : 0, mode };
+
+    // Grim Hollow (5.5E) features, found by name on the creature: these are not coded as initiative bonuses in Foundry.
+    const has = names => actor.items.some(i => i.type === 'feat' && names.includes(i.name.trim().toLowerCase()));
+    const abilityMod = key => Number(actor.system.abilities?.[key]?.mod) || 0;
+    const profBonus = Number(actor.system.attributes?.prof) || 0;
+    const profAlready = Number.isNumeric(init.prof?.term) && Number(init.prof.flat) > 0; // Foundry already adds it
+    if (has(['quick initiative']) && !profAlready) bonus += profBonus;       // add your proficiency bonus
+    if (has(["ambusher's advantage"])) bonus += abilityMod('int');          // add your Intelligence modifier
+    if (has(['sixth sense'])) bonus += abilityMod('cha');                   // add your Charisma modifier
+    // "Treat a roll of 9 or lower as 10": Focused Initiative (Quick Initiative taken twice) and Ready for Action.
+    const minDie = has(['focused initiative', 'ready for action']) ? 10 : 0;
+    return { bonus: Number.isFinite(bonus) ? bonus : 0, mode, minDie };
 }
 
 // The bonus and advantage applied to a roll that is already made (the secret attack roll). The attack itself is left
 // untouched; only the initiative number changes. Returns the adjusted total.
 async function applyInitiativeExtras(actor, total, natural) {
-    const { bonus, mode } = initiativeExtras(actor);
+    const { bonus, mode, minDie } = initiativeExtras(actor);
     let delta = 0;
+    let die = natural;
     if (mode && Number.isFinite(natural)) {
         const second = new Roll('1d20');
         await second.evaluate();
-        delta = mode > 0 ? Math.max(0, second.total - natural) : Math.min(0, second.total - natural);
+        die = mode > 0 ? Math.max(natural, second.total) : Math.min(natural, second.total);
+        delta = die - natural;
     }
+    if (minDie && Number.isFinite(die) && die < minDie) delta += minDie - die; // treat a low die as the minimum
     return { total: total + bonus + delta, bonus, mode, delta };
 }
 
@@ -720,13 +734,16 @@ async function rollInitiativeD20(actor, abilityKey) {
     const hasMod = Number.isFinite(mod);
     // Condition penalties (and, for attacks, Bless and the like) are already inside an attack roll, so they are only
     // added here, to the d20 used when the action has no attack roll.
-    const { bonus: feats, mode } = initiativeExtras(actor);
+    const { bonus: feats, mode, minDie } = initiativeExtras(actor);
     const bonus = feats + (Number(actor.conditionRollReduction) || 0);
     const die = mode > 0 ? '2d20kh' : mode < 0 ? '2d20kl' : '1d20';
     const roll = new Roll(die + (hasMod ? ' + @mod' : '') + (bonus ? ' + @bonus' : ''), { mod, bonus });
     await roll.evaluate();
+    let total = roll.total;
+    const kept = roll.dice?.[0]?.results?.find(x => x.active)?.result;
+    if (minDie && Number.isFinite(kept) && kept < minDie) total += minDie - kept; // treat a low die as the minimum
     const label = hasMod ? (CONFIG.DND5E.abilities[abilityKey]?.label ?? abilityKey) : 'flat d20';
-    return { total: roll.total, formula: roll.formula, label };
+    return { total, formula: roll.formula, label };
 }
 
 // Roll initiative for an activity and write it into the activity's chat card.
