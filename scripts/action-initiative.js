@@ -123,6 +123,7 @@ Hooks.once('socketlib.ready', () => {
     socket.register('startTimer', startTimer);
     socket.register('showMessage', showMessage);
     socket.register('promoteNext', promoteNext);
+    socket.register('roundStartedByPlayer', roundStartedByPlayer);
     socket.register('setCardFlag', setCardFlag);
     socket.register('promptSave', promptSave);
     for (const [name, fn] of Object.entries(api.socketFns)) socket.register(name, fn);
@@ -388,11 +389,27 @@ Hooks.on('dnd5e.rollInitiative', (actor, combatants) => {
 });
 
 
+// Foundry's combatRound hook only fires on the client that advanced the round. When a player ends the last turn, that
+// is the player's client, so the GM's client (which does the resetting) never heard about the new round. The player's
+// client therefore asks the GM's client to do it.
 async function onRoundStart(combat) {
     decisions.clear();
     ui.combat.render();
 
-    if (game.user === game.users.find(u => u.isGM && u.active)) {
+    if (game.user === game.users.find(u => u.isGM && u.active)) return resetForNewRound(combat);
+    if (!game.user.isGM && socket) await socket.executeAsGM('roundStartedByPlayer', combat.id);
+}
+
+async function roundStartedByPlayer(combatId) {
+    const combat = game.combats.get(combatId);
+    if (!combat) return;
+    await new Promise(resolve => setTimeout(resolve, 400)); // let the round change itself finish first
+    decisions.clear();
+    await resetForNewRound(combat);
+}
+
+async function resetForNewRound(combat) {
+    {
         for (const token of canvas.tokens.placeables) {
             if ((token.document?.getFlag(moduleID, 'targets') || []).length) {
                 await token.document.unsetFlag(moduleID, 'targets');
