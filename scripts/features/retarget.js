@@ -168,3 +168,48 @@ Hooks.on('actionInitiative.preDeferredAttack', ctx => {
     ctx.penalty = Number(PENALTY); // used when the roll made at declaration is reused
     ctx.notes.push(`target changed to ${newTarget.name}: ${PENALTY}`);
 });
+
+/* ---- After a move that was stopped: pick a new target if the old one is out of reach ---- */
+
+globalThis.ActionInitiativeAPI.retargetAfterMove = async ({ combatant, entry, extraAnswers, tokenDoc }) => {
+    if (!enabled()) return;
+    const activity = fromUuidSync(entry.activityUuid);
+    const attacker = tokenDoc?.object;
+    if (!activity || !attacker) return;
+
+    const choice = extraAnswers.retarget ?? 'original';
+    const current = (choice === 'original' ? (entry.originalTargets ?? []) : [choice])
+        .map(uuid => fromUuidSync(uuid)?.object).filter(t => t && !isDefeated(t));
+    const reach = reachOf(activity);
+    // Measure from where the token really is now, not from where it is still sliding to.
+    const size = canvas.grid.size;
+    const here = {
+        center: { x: tokenDoc.x + tokenDoc.width * size / 2, y: tokenDoc.y + tokenDoc.height * size / 2 },
+        document: tokenDoc
+    };
+    if (current.some(t => withinReach(here, t, reach))) return; // still in reach: nothing to do
+
+    const coverOf = t => globalThis.ActionInitiativeAPI?.cover?.measure(attacker, t) ?? { level: 0, label: '' };
+    const candidates = canvas.tokens.placeables.filter(t =>
+        t.document.id !== tokenDoc.id && t.actor && !t.document.hidden && !isDefeated(t)
+        && !current.some(c => c.document.id === t.document.id)
+        && withinReach(here, t, reach) && coverOf(t).level < 3);
+    const who = current.length ? current.map(t => t.name).join('; ') : 'the original target';
+    if (!candidates.length) {
+        ui.notifications.warn(`${combatant.name} was stopped and ${who} is out of reach, and no one else is in reach.`);
+        return;
+    }
+    const options = candidates.map((t, i) =>
+        `<option value="${t.document.uuid}" ${i === 0 ? 'selected' : ''}>${[t.name, coverOf(t).label].filter(Boolean).join(', ')}</option>`).join('');
+    const picked = await foundry.applications.api.DialogV2.wait({
+        window: { title: `${combatant.name}: new target` },
+        content: `<p>The move was stopped, so <strong>${who}</strong> is out of reach. Pick another target (${PENALTY} to the attack).</p>
+            <div class="form-group"><label>Target</label><select name="newTarget">${options}</select></div>`,
+        buttons: [{
+            action: 'go', label: 'Attack this target', default: true,
+            callback: (event, button) => button.form?.elements?.newTarget?.value
+        }],
+        rejectClose: false
+    });
+    if (picked) extraAnswers.retarget = picked;
+};

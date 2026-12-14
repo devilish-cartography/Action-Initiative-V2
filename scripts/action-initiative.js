@@ -59,6 +59,14 @@ Hooks.once('init', () => {
         }
     });
 
+    game.settings.register(moduleID, 'stopPlannedMoves', {
+        name: 'Stop planned moves at creatures on the other side',
+        hint: 'A move can be planned through any creature, but when the planned path is played on the creature\'s turn it stops in front of a creature with a different disposition (a hostile, neutral or secret creature for a friendly one, and the other way round). If the attack target is then out of reach, the player is asked to pick a new target.',
+        scope: 'world',
+        config: true,
+        type: Boolean,
+        default: true
+    });
     game.settings.register(moduleID, 'preplanMovement', {
         name: 'Pre-plan Movement While Declaring',
         hint: 'While your round is in the declaring phase, dragging your token records a planned move (shown as a ghost) instead of moving it. Turn this off on your own computer to move tokens normally.',
@@ -1060,7 +1068,16 @@ async function turnPrompt(combatant) {
 
     if (hasPlan) {
         await tokenDoc.unsetFlag(moduleID, 'plan');
-        if (movement === 'plan') await playPlannedMove(tokenDoc, plan);
+        if (movement === 'plan') {
+            const result = await playPlannedMove(tokenDoc, plan);
+            // The path was cut short: an attack whose target is now out of reach gets a chance to pick another.
+            if (result?.blocker) {
+                for (const entry of mine.filter(e => e.type === 'attack')) {
+                    try { await api.retargetAfterMove?.({ combatant, entry, extraAnswers, tokenDoc }); }
+                    catch (err) { console.error(`${moduleID} | choosing a new target after a stopped move failed`, err); }
+                }
+            }
+        }
     }
     if (mine.length) await runDeferred(combatant, mine, rollMode, extraAnswers);
 }
@@ -1635,23 +1652,84 @@ async function drawPlans() {
     }
 }
 
-// Play out a planned path as if the player had just finished dragging the token.
+// A creature blocks a move when it is on the other side: its disposition differs from the mover's.
+// (Planning ignores this completely; only playing the path on the turn stops at them.)
+function blocksMove(mover, other) {
+    if (other.id === mover.id || !other.actor || other.hidden) return false;
+    if (other.actor.system?.attributes?.hp?.value === 0) return false; // a fallen creature doesn't block
+    return other.disposition !== mover.disposition;
+}
+
+function overlapsToken(x, y, w, h, other, size) {
+    const inset = size * 0.1; // squeezing past an edge doesn't count
+    const ax = x + inset, ay = y + inset, aw = w - inset * 2, ah = h - inset * 2;
+    const bx = other.x + inset, by = other.y + inset, bw = other.width * size - inset * 2, bh = other.height * size - inset * 2;
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+// Walk the planned points and cut the path short in front of the first creature on the other side.
+// Returns the points that can still be walked and the creature that stopped the move (or null).
+function trimPlannedPath(tokenDoc, points) {
+    if (!game.settings.get(moduleID, 'stopPlannedMoves') || !canvas?.ready) return { points, blocker: null };
+    const size = canvas.grid.size;
+    const w = tokenDoc.width * size, h = tokenDoc.height * size;
+    const blockers = canvas.scene.tokens.filter(d => blocksMove(tokenDoc, d));
+    if (!blockers.length) return { points, blocker: null };
+    const snap = pt => {
+        try {
+            const p = canvas.grid.getSnappedPoint(pt, { mode: CONST.GRID_SNAPPING_MODES.TOP_LEFT_CORNER });
+            if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+        } catch { /* fall through */ }
+        return pt;
+    };
+    const free = pt => !blockers.some(b => overlapsToken(pt.x, pt.y, w, h, b, size));
+    const kept = [];
+    let prev = { x: tokenDoc.x, y: tokenDoc.y };
+    for (const p of points) {
+        const steps = Math.max(1, Math.ceil(Math.hypot(p.x - prev.x, p.y - prev.y) / (size / 4)));
+        let last = prev;
+        for (let i = 1; i <= steps; i++) {
+            const pt = { x: prev.x + (p.x - prev.x) * i / steps, y: prev.y + (p.y - prev.y) * i / steps };
+            const hit = blockers.find(b => overlapsToken(pt.x, pt.y, w, h, b, size));
+            if (hit) {
+                let stop = snap(last);
+                if (!free(stop)) stop = last;
+                if (Math.hypot(stop.x - tokenDoc.x, stop.y - tokenDoc.y) > 1) kept.push({ x: stop.x, y: stop.y });
+                return { points: kept, blocker: hit };
+            }
+            last = pt;
+        }
+        kept.push({ x: p.x, y: p.y });
+        prev = p;
+    }
+    return { points: kept, blocker: null };
+}
+
+// Play out a planned path as if the player had just finished dragging the token. Stops in front of a creature
+// on the other side. Returns { blocker } (null when the whole path was walked).
 async function playPlannedMove(tokenDoc, plan) {
+    const { points, blocker } = trimPlannedPath(tokenDoc, plan.points.map(p => ({ x: p.x, y: p.y })));
     planBypass = true;
     try {
-        const waypoints = plan.points.map(p => ({ x: p.x, y: p.y }));
-        if (typeof tokenDoc.move === 'function') {
-            try {
-                await tokenDoc.move(waypoints, { method: 'api', showRuler: true });
-                return;
-            } catch (err) {
-                console.warn(`${moduleID} | TokenDocument#move failed, moving step by step instead`, err);
+        if (points.length) {
+            if (typeof tokenDoc.move === 'function') {
+                try {
+                    await tokenDoc.move(points, { method: 'api', showRuler: true });
+                } catch (err) {
+                    console.warn(`${moduleID} | TokenDocument#move failed, moving step by step instead`, err);
+                    for (const p of points) await tokenDoc.update({ x: p.x, y: p.y }, { animate: true });
+                }
+            } else {
+                for (const p of points) await tokenDoc.update({ x: p.x, y: p.y }, { animate: true });
             }
         }
-        for (const p of waypoints) await tokenDoc.update({ x: p.x, y: p.y }, { animate: true });
     } finally {
         planBypass = false;
     }
+    if (blocker) {
+        await ChatMessage.create({ content: `<em>${tokenDoc.name}'s move was stopped by ${blocker.name}.</em>` });
+    }
+    return { blocker };
 }
 
 
