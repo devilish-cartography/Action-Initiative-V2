@@ -1005,17 +1005,20 @@ function storableConfig(config) {
 function initiativeGroupInfo(activity) {
     const range = activity.range ?? {};
     const closeRange = range.units === 'touch' || (range.units === 'ft' && Number(range.value) > 0 && Number(range.value) <= 5);
+    // Reach: a reach figure on the attack (10 ft, 15 ft...) or the Reach weapon property.
+    const reach = Math.max(Number(range.reach) || 0, Number(activity.item?.system?.range?.reach) || 0);
+    const hasReach = reach > 0 || !!activity.item?.system?.properties?.has?.('rch');
     if (activity.type === 'attack') {
         const kind = activity.attack?.type?.value;
         if (kind === 'ranged') return { group: 2, why: 'ranged attack' };
-        if (kind === 'melee') return { group: 1, why: 'melee attack' };
-        return closeRange ? { group: 1, why: 'attack with no melee/ranged type, short range' }
-            : { group: 2, why: 'attack with no melee/ranged type, long range' };
+        if (kind === 'melee') return { group: 1, why: hasReach && reach > 5 ? `melee attack with ${reach} ft reach` : hasReach ? 'melee attack with the Reach property' : 'melee attack' };
+        if (hasReach || closeRange) return { group: 1, why: 'attack with no melee/ranged type, but it has reach or short range' };
+        return { group: 2, why: 'attack with no melee/ranged type, long range' };
     }
     if (activity.type === 'heal') return { group: 3, why: 'healing' };
     const dealsDamage = (activity.damage?.parts?.length ?? 0) > 0 || activity.type === 'damage';
     if (!dealsDamage) return { group: 3, why: `${activity.type} with no damage` };
-    return closeRange ? { group: 1, why: 'damage at touch or 5 ft' } : { group: 2, why: 'damage at range or in an area' };
+    return closeRange || hasReach ? { group: 1, why: 'damage at touch, 5 ft or with reach' } : { group: 2, why: 'damage at range or in an area' };
 }
 const activityGroup = activity => initiativeGroupInfo(activity).group;
 
